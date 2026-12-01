@@ -1,0 +1,1153 @@
+# =============================================================================
+#  Entrance MFA - any 2 of 5 factors unlock the front door, or 1 guest code
+# =============================================================================
+#
+#  Factors, and where each one comes from:
+#
+#    1. wifi    binary_sensor.is_*_home                    standing
+#    2. face    Frigate, MQTT frigate/tracked_object_update momentary
+#    3. tag     esphome.entrance_tag                       momentary
+#    4. pin     esphome.entrance_pin                       momentary
+#    5. finger  esphome.entrance_fingerprint               momentary
+#
+#  The ESP32 panel is a sensor hub - it reads credentials and reports them, and
+#  owns no relay. Every access decision is made here. See
+#  esphome/entrance-mfa.yaml in this folder, for the events and actions.
+#
+#  WiFi is a *standing* factor: it can be queried at any moment, so it needs no
+#  memory. The other four are momentary and are held for `factor_window`
+#  seconds in sensor.entrance_pending_factors.
+#
+#  Every factor records `from_panel` (true for PIN, card and finger), which
+#  the feedback logic uses and which any extra policy can build on.
+#
+#  -----------------------------------------------------------------------------
+#  Guest codes: one factor, on purpose
+#  -----------------------------------------------------------------------------
+#  A PIN or card mapped to a key starting with `guest_` belongs to a guest, and
+#  opens the door on its own - the one deliberate exception to "two factors".
+#  What bounds it instead is three entities per guest, all found from the key
+#  (guest_cleaner -> *.entrance_guest_cleaner):
+#
+#    input_boolean  on/off switch           off = refused
+#    binary_sensor  condition, any template off = refused; its optional
+#                                           `maximum` attribute is the limit
+#    input_number   uses                    at that maximum = refused
+#
+#  They live in packages/entrance_guests/, one file per guest. A missing or
+#  broken one refuses the code rather than letting it through, and nothing
+#  ever expires away: a guest stays defined until its file is deleted. Every
+#  guest outcome, refusals included, goes out on entrance_access with
+#  guest: true, which is the hook for reporting who used a code.
+#
+#  The tally is an input_number and not a counter for one reason: a YAML
+#  reload can create an input_number, but the counter integration has no
+#  reload service, so a new guest's counter would not exist until a restart.
+#  Every other entity a guest needs reloads, so a guest can be added, changed
+#  or deleted without one.
+#
+#  -----------------------------------------------------------------------------
+#  Brute-force lockout
+#  -----------------------------------------------------------------------------
+#  The keypad validates nothing and accepts guesses all night, and a guest code
+#  opens the door on its own - so guessing is rationed here. Five credentials
+#  that belong to nobody on one factor, none more than ten minutes after the
+#  one before, lock that factor out for an hour: an unknown PIN (or one too
+#  short), an unknown card, a finger that matched no stored template or one not
+#  in the registry. While it lasts, every credential of that factor is refused,
+#  whoever it belongs to - guests included - and the other factors carry on.
+#  Refusals of credentials the engine does know (a guest out of hours, a
+#  switched-off factor) are not guesses and are not counted.
+#
+#  The lockout is a timer per factor, timer.entrance_lockout_*, not the
+#  factor's switch. Switching the factor off and back on would have to catch
+#  timer.finished, and a timer that runs out while Home Assistant is down
+#  finishes during startup, before any automation is listening - the factor
+#  would stay off for good. A timer that is not running is simply not a
+#  lockout, however it stopped. It also leaves the switches to the house.
+#  Cancel or finish the timer to end a lockout early.
+#
+#  -----------------------------------------------------------------------------
+#  This file is the engine, and nothing else
+#  -----------------------------------------------------------------------------
+#  It holds no names, no credentials and no house rules, so it can be reused as
+#  it is. Everything specific to a household sits around it:
+#
+#    Configuration  packages/entrance_people.yaml     who lives here
+#                   packages/entrance_guests/         guest codes
+#                   packages/secrets.yaml             entrance_pins, entrance_cards
+#    Controls       input_boolean.entrance_factor_*   one switch per factor
+#                   timer.entrance_lockout_*          a factor's lockout, if running
+#                   input_number.entrance_factor_window
+#    Announcements  event entrance_access             every outcome it acts on
+#                   events entrance_lockout_started   a factor was locked out
+#                          entrance_lockout_ended     ... and is back
+#
+#  The two credential maps sit next to the engine, in packages/secrets.yaml,
+#  which packages/.gitignore keeps out of git (secrets.yaml.example is the
+#  template). Home Assistant reads a !secret from the closest secrets.yaml, so
+#  these two are found there and every other secret in the root one.
+#
+#  House rules - quiet periods, phone alerts, who gets told what - belong in
+#  the house's own automations, which act on the engine only through those
+#  controls and those events. Nothing in here reaches out to them.
+#
+#  Wiring: the only entities named here that belong to one particular house.
+#  Reusing the engine means changing these and nothing else:
+#
+#    lock.door_lock                       the lock it opens and re-locks
+#    binary_sensor.entrance_door_opening  the door contact
+#    front_door                           the Frigate camera watching the door
+#
+#  The panel's events and actions (esphome.entrance_*, esphome.entrance_mfa_*)
+#  come with the ESP-Entrance-MFA firmware and are not wiring.
+#
+#  entrance_access carries: person, name, guest, factors, result, reason.
+#    result  granted | already_unlocked | refused | unlock_failed
+#  A credential that belongs to nobody is refused with person and name empty.
+#  It never carries a PIN or a card number. The recorder keeps these events, so
+#  together with the logbook they are a credential-free audit trail.
+#
+#  entrance_lockout_started carries factor, attempts and until (ISO time);
+#  entrance_lockout_ended carries factor.
+#
+#  Tests: CI does not run them. After editing this file, the entrance people
+#  and guest files, or an entrance automation, run the scenarios locally -
+#  tests/entrance/README.md has the command and what counts as an edit.
+#
+#  Muting the per-factor beep while keeping the LEDs is not possible from
+#  here: the panel chirps locally on a PIN or finger read before Home
+#  Assistant is even told, so it needs a gate in the panel firmware.
+# =============================================================================
+
+template:
+  # ---------------------------------------------------------------------------
+  #  The pending-factor store: a rolling list of momentary factors.
+  # ---------------------------------------------------------------------------
+  #  Rebuilt on every entrance_factor event by reading its own previous value.
+  #  Expired records and any earlier record of the same person+factor are
+  #  dropped, so re-presenting one credential twice can never count as two
+  #  factors.
+  #
+  #  It reads itself back by entity_id rather than through `this`. `this` is
+  #  NOT available here: a trigger entity's block-level `variables:` is
+  #  rendered by ScriptVariables, which does not inject it, and only the
+  #  `state:` and `attributes:` templates get it. Using `this` here raises
+  #  "'this' is undefined", the sensor never leaves `unknown`, and the whole
+  #  engine goes quiet with nothing to unlock on.
+  #
+  #  The self-reference is safe and returns the pre-update value, because the
+  #  entity is written only after these variables render. It cannot loop
+  #  either: a trigger-based entity re-renders on its triggers, never on the
+  #  state it depends on.
+  #
+  #  Timestamps are floats, never datetimes: trigger-entity attributes
+  #  round-trip through repr() and literal_eval(), and a datetime silently
+  #  comes back as a string.
+  #
+  #  These sensors restore across a restart, so a factor can outlive a reboot.
+  #  The age filter in "Entrance: evaluate factors" discards it just the same,
+  #  and that automation skips the sensor appearing, being restored or being
+  #  reloaded: they are not a factor, and it must not answer them at the panel.
+  # ---------------------------------------------------------------------------
+  - triggers:
+      - trigger: event
+        event_type: entrance_factor
+      - trigger: event
+        event_type: entrance_factor_clear
+    variables:
+      factor_window: "{{ states('input_number.entrance_factor_window') | float(60) }}"
+      now_ts: "{{ as_timestamp(trigger.event.time_fired) | round(3) }}"
+      clearing: "{{ trigger.event.event_type == 'entrance_factor_clear' }}"
+      subject: "{{ trigger.event.data.person }}"
+      slot: "{{ subject ~ ':' ~ (trigger.event.data.factor | default('', true)) }}"
+      live: >-
+        {{ (state_attr('sensor.entrance_pending_factors', 'factors') or [])
+           | rejectattr('ts', 'lt', now_ts - factor_window)
+           | list }}
+      kept: "{{ live | rejectattr('slot', 'eq', slot) | list }}"
+      merged: >-
+        {{ (kept | rejectattr('person', 'eq', subject) | list) if clearing
+           else (kept + [{
+                  'slot': slot,
+                  'person': subject,
+                  'factor': trigger.event.data.factor,
+                  'from_panel': trigger.event.data.from_panel,
+                  'ts': now_ts
+                }])[-10:] }}
+    sensor:
+      - name: "Entrance Pending Factors"
+        unique_id: entrance_pending_factors
+        icon: mdi:shield-half-full
+        state: "{{ merged | count }}"
+        attributes:
+          factors: "{{ merged }}"
+          # Read by the evaluator so a clear cannot be mistaken for a new
+          # factor and draw a spurious "pending" beep.
+          last_person: "{{ subject }}"
+          last_action: "{{ 'clear' if clearing else 'add' }}"
+          # Also read by the evaluator, to decide whether this factor has
+          # earned a beep at the panel. `last_repeat` is true when the same
+          # person+factor was already live in the store - Frigate re-reports
+          # the same face many times on one approach, and only the first of
+          # those is news to anybody.
+          last_from_panel: "{{ trigger.event.data.from_panel | default(false) }}"
+          last_repeat: "{{ (live | count) != (kept | count) }}"
+
+
+input_number:
+  # How long a momentary factor stays valid while waiting for a second one.
+  # Defined here rather than in the UI so it is version-controlled; every read
+  # carries a fallback so a reload cannot break the engine mid-authentication.
+  entrance_factor_window:
+    name: Entrance Factor Window
+    icon: mdi:timer-sand
+    min: 15
+    max: 300
+    step: 5
+    unit_of_measurement: s
+    mode: box
+
+
+input_boolean:
+  # ---------------------------------------------------------------------------
+  #  One switch per factor. Off means the engine ignores that factor.
+  # ---------------------------------------------------------------------------
+  #  The engine's controls for whatever needs a factor out of play for a
+  #  while: a house rule, a brute-force lockout, a camera that misbehaves.
+  #  What "off" means for each:
+  #
+  #    wifi              not counted
+  #    face              the face automation does not run - nothing beeps,
+  #                      nothing is logged
+  #    pin, tag, finger  refused: a red flash at the panel and the reason in
+  #                      the logbook, because somebody did present something
+  #
+  #  A brute-force lockout does not touch these - it has its own timers, below.
+  #
+  #  No `initial:`, on purpose. The switches keep their state across a
+  #  restart, so a factor switched off for a reason stays off through a
+  #  reboot. The price is that a newly created switch starts off: switch all
+  #  five on once after the first deploy, or every factor is refused.
+  # ---------------------------------------------------------------------------
+  entrance_factor_wifi:
+    name: Entrance factor phone
+    icon: mdi:cellphone-wireless
+  entrance_factor_face:
+    name: Entrance factor face
+    icon: mdi:face-recognition
+  entrance_factor_tag:
+    name: Entrance factor card
+    icon: mdi:card-account-details-outline
+  entrance_factor_pin:
+    name: Entrance factor PIN
+    icon: mdi:dialpad
+  entrance_factor_finger:
+    name: Entrance factor fingerprint
+    icon: mdi:fingerprint
+
+
+input_datetime:
+  entrance_last_mfa_unlock:
+    name: Entrance Last MFA Unlock
+    has_date: true
+    has_time: true
+
+  # When the panel last answered anybody, used to keep passive factors quiet
+  # for the rest of an unlocked stretch. Separate from the unlock marker above
+  # on purpose: that one licenses the MFA re-lock, and stamping it for a beep
+  # would hand this engine a door it never opened.
+  entrance_last_panel_ack:
+    name: Entrance Last Panel Ack
+    has_date: true
+    has_time: true
+
+
+timer:
+  # ---------------------------------------------------------------------------
+  #  Brute-force lockout: one timer per factor that can be guessed at.
+  # ---------------------------------------------------------------------------
+  #  While a factor's timer runs - active or paused - the funnel refuses that
+  #  factor. The hour is set where the timer is started, in "Entrance: lock a
+  #  factor out after five wrong credentials". Restored across a restart, so a
+  #  reboot neither ends a lockout early nor strands one: a timer that ran out
+  #  while Home Assistant was down comes back idle.
+  # ---------------------------------------------------------------------------
+  entrance_lockout_pin:
+    name: Entrance lockout PIN
+    icon: mdi:dialpad
+    restore: true
+  entrance_lockout_tag:
+    name: Entrance lockout card
+    icon: mdi:card-account-details-outline
+    restore: true
+  entrance_lockout_finger:
+    name: Entrance lockout fingerprint
+    icon: mdi:fingerprint
+    restore: true
+
+
+counter:
+  # Wrong credentials per factor since the last quiet spell. Not restored, on
+  # purpose: what forgets them after ten quiet minutes is a `for:` trigger,
+  # which a restart cancels - so a restart forgets them instead.
+  entrance_wrong_pin:
+    name: Entrance wrong PINs
+    icon: mdi:dialpad
+    restore: false
+  entrance_wrong_tag:
+    name: Entrance wrong cards
+    icon: mdi:card-account-details-outline
+    restore: false
+  entrance_wrong_finger:
+    name: Entrance wrong fingerprints
+    icon: mdi:fingerprint
+    restore: false
+
+
+script:
+  # ---------------------------------------------------------------------------
+  #  The single funnel every factor passes through.
+  # ---------------------------------------------------------------------------
+  #  Deliberately thin: it checks the factor is switched on and not locked
+  #  out, and the person may use it right now, then puts the factor on the
+  #  bus. For a guest, "may use it right now" means switched on, its
+  #  condition true and under the limit. The decision belongs to "Entrance:
+  #  evaluate factors", which runs after the store has been updated and so
+  #  cannot race it.
+  # ---------------------------------------------------------------------------
+  entrance_offer_factor:
+    alias: "Entrance: offer a factor"
+    mode: queued
+    max: 10
+    fields:
+      factor:
+        description: One of pin, tag, finger, face
+        required: true
+        example: pin
+        selector:
+          select:
+            options: [pin, tag, finger, face]
+      person:
+        description: >-
+          Key into sensor.entrance_people, or a guest_ key naming a guest in
+          packages/entrance_guests/
+        required: true
+        example: me
+        selector:
+          text:
+      from_panel:
+        description: True if this factor came from the ESP32 panel
+        required: true
+        selector:
+          boolean:
+    sequence:
+      - variables:
+          is_guest: "{{ (person | string).startswith('guest_') }}"
+          name: >-
+            {{ (entity_name('input_boolean.entrance_' ~ person) or person)
+               if is_guest else person }}
+          # Empty when the factor may go on to be counted, otherwise the
+          # reason it may not - which is what the logbook is told. For a guest
+          # every check fails closed: an entity that is missing, or a condition
+          # template that does not render, refuses the code. A lockout refuses
+          # every credential of its factor, whoever it belongs to.
+          refusal: >-
+            {%- set switch = 'input_boolean.entrance_' ~ person -%}
+            {%- set condition = 'binary_sensor.entrance_' ~ person -%}
+            {%- set uses = 'input_number.entrance_' ~ person -%}
+            {%- set limit = state_attr(condition, 'maximum') -%}
+            {%- if not is_state('input_boolean.entrance_factor_' ~ factor, 'on') -%}
+              the {{ factor }} factor is switched off
+            {%- elif is_state('timer.entrance_lockout_' ~ factor, ['active', 'paused']) -%}
+              the {{ factor }} factor is locked out after repeated wrong attempts
+            {%- elif not is_guest -%}
+              {{- '' if (state_attr('sensor.entrance_people', 'people') or {})
+                          .get(person, {}).get('enabled', false)
+                     else 'not enabled in the registry' -}}
+            {%- elif not has_value(switch) -%}
+              there is no such guest
+            {%- elif not is_state(switch, 'on') -%}
+              the guest is switched off
+            {%- elif not has_value(condition) -%}
+              the guest's condition is unavailable
+            {%- elif not is_state(condition, 'on') -%}
+              the guest is not allowed right now
+            {%- elif not has_value(uses) -%}
+              the guest has no uses counter
+            {%- elif limit is not none and states(uses) | int(0) >= limit | int(0) -%}
+              all {{ limit }} uses are spent
+            {%- endif -%}
+      - if:
+          - alias: Nothing stands in the way
+            condition: template
+            value_template: "{{ refusal == '' }}"
+        then:
+          - event: entrance_factor
+            event_data:
+              person: "{{ person }}"
+              factor: "{{ factor }}"
+              from_panel: "{{ from_panel }}"
+        else:
+          - action: logbook.log
+            data:
+              name: Entrance
+              message: "{{ factor }} from {{ person }} refused - {{ refusal }}"
+              entity_id: sensor.entrance_pending_factors
+          # A credential somebody presented is always answered - going quiet
+          # reads as a broken panel. A face was not presented, so it is not.
+          - if:
+              - alias: Somebody presented a credential
+                condition: template
+                value_template: "{{ from_panel }}"
+            then:
+              - action: esphome.entrance_mfa_feedback_denied
+                continue_on_error: true
+              - event: entrance_access
+                event_data:
+                  person: "{{ person }}"
+                  name: "{{ name }}"
+                  guest: "{{ is_guest }}"
+                  factors: "{{ [factor] }}"
+                  result: refused
+                  reason: "{{ refusal }}"
+
+
+automation:
+  # ===========================================================================
+  #  The decision
+  # ===========================================================================
+  - id: entrance_mfa_evaluate
+    alias: "Entrance: evaluate factors and unlock"
+    description: >-
+      Counts the distinct live factors held by whoever just presented one, adds
+      the WiFi standing factor if it is live, and unlocks once there are
+      enough: two for a person, one for a guest code.
+    mode: queued
+    max: 10
+    triggers:
+      # Fires on the attribute change too, so a repeated factor that leaves the
+      # count unchanged is still evaluated.
+      - trigger: state
+        entity_id: sensor.entrance_pending_factors
+    conditions:
+      - alias: A real change, not the sensor being restored, removed or reloaded
+        condition: template
+        value_template: >-
+          {{ trigger.from_state is not none and trigger.to_state is not none
+             and not trigger.from_state.attributes.get('restored', false)
+             and not trigger.to_state.attributes.get('restored', false) }}
+        note: >-
+          Startup and every reload park the sensor as unavailable with
+          restored: true, then bring it back. A real render failure is plain
+          unavailable, so the fault branch below still announces it.
+    actions:
+      - variables:
+          last_action: >-
+            {{ state_attr('sensor.entrance_pending_factors', 'last_action') }}
+      # This used to be a condition, which meant that if the store stopped
+      # reporting the automation went silent - indistinguishable from never
+      # having fired at all. Now the fault announces itself.
+      - if:
+          - alias: The pending-factor store is not reporting
+            condition: template
+            value_template: "{{ last_action is none }}"
+        then:
+          - action: logbook.log
+            data:
+              name: Entrance
+              message: >-
+                FAULT - sensor.entrance_pending_factors is not updating (state
+                is '{{ states('sensor.entrance_pending_factors') }}'). Its
+                template is failing to render; see Settings > System > Logs.
+              entity_id: sensor.entrance_pending_factors
+          # Deny at the panel too. A fault the person cannot see just makes
+          # them present credentials again; red tells them to use a key.
+          - action: esphome.entrance_mfa_feedback_denied
+            continue_on_error: true
+          - stop: Pending-factor store is not reporting
+      - if:
+          - condition: template
+            value_template: "{{ last_action != 'add' }}"
+        then:
+          - stop: Factors were cleared after a grant, nothing to evaluate
+      - variables:
+          factor_window: "{{ states('input_number.entrance_factor_window') | float(60) }}"
+          now_ts: "{{ now().timestamp() }}"
+          subject: >-
+            {{ state_attr('sensor.entrance_pending_factors', 'last_person') }}
+          # A guest's code was already checked against its switch, condition and
+          # limit on the way in, by the funnel - which is why one is enough.
+          is_guest: "{{ (subject | string).startswith('guest_') }}"
+          required: "{{ 1 if is_guest else 2 }}"
+          name: >-
+            {{ (entity_name('input_boolean.entrance_' ~ subject) or subject)
+               if is_guest else subject }}
+          people: "{{ state_attr('sensor.entrance_people', 'people') or {} }}"
+          presence_entity: "{{ people.get(subject, {}).get('presence', '') }}"
+          # WiFi counts ONLY if the phone joined the network in the last five
+          # minutes. What this factor actually attests is "this person just
+          # arrived" - not "this person's phone is on the WiFi", which stays
+          # true all night while they are asleep indoors.
+          #
+          # An earlier version also accepted "the camera can see somebody at
+          # the door", meant as a convenience for arriving with an already
+          # connected phone. That clause was a hole, not a convenience: the
+          # person the camera sees is whoever is standing there, so it was
+          # satisfied exactly when an attacker was at the door. Anyone holding
+          # one stolen factor could pair it with a resident sitting on the sofa
+          # and walk in. Do not reintroduce it, or anything else that keys off
+          # presence AT the door - the door is where the attacker is.
+          #
+          # The cost is real and accepted: if your phone is already associated
+          # as you walk up (WiFi reaching the street, or coming in from the
+          # garden), WiFi is not a live factor and you need two others.
+          #
+          # Nor does it count for the first five minutes after Home Assistant
+          # starts: a restart gives every presence sensor a fresh last_changed,
+          # which would make every phone at home look like it had just arrived.
+          # If sensor.uptime is missing it fails closed - WiFi is simply out.
+          wifi_window: 300
+          wifi_live: >-
+            {{ is_state('input_boolean.entrance_factor_wifi', 'on')
+               and presence_entity != ''
+               and has_value(presence_entity)
+               and is_state(presence_entity, 'on')
+               and now_ts - as_timestamp(states[presence_entity].last_changed) < wifi_window
+               and has_value('sensor.uptime')
+               and now_ts - as_timestamp(states('sensor.uptime')) > wifi_window }}
+          panel_factors: >-
+            {{ (state_attr('sensor.entrance_pending_factors', 'factors') or [])
+               | rejectattr('ts', 'lt', now_ts - factor_window)
+               | selectattr('person', 'eq', subject)
+               | map(attribute='factor') | unique | list }}
+          factors: "{{ panel_factors + (['wifi'] if wifi_live else []) }}"
+          total: "{{ factors | count }}"
+          # --- how loud to be about it -------------------------------------
+          # A credential someone actually held up to the panel is a deliberate
+          # act and always gets an answer. A face is not an act: the camera
+          # reports it repeatedly for as long as somebody stands there, so it
+          # is answered once and then goes quiet. For a stretch in which faces
+          # should get no answer at all, switch the face factor off.
+          from_panel: >-
+            {{ state_attr('sensor.entrance_pending_factors', 'last_from_panel') }}
+          is_repeat: >-
+            {{ state_attr('sensor.entrance_pending_factors', 'last_repeat') }}
+          # Keyed off the door rather than a fixed cooldown, so the quiet lasts
+          # exactly as long as this open stretch and the next one starts fresh.
+          acked_since_unlock: >-
+            {{ (state_attr('input_datetime.entrance_last_panel_ack', 'timestamp') | float(0))
+               > (as_timestamp(states.lock.door_lock.last_changed, 0)
+                  if has_value('lock.door_lock') else 0) }}
+      - alias: Somebody presented something just now
+        condition: template
+        value_template: "{{ panel_factors | count > 0 }}"
+        note: >-
+          A restart restores the store and fires this once more, with nothing
+          presented. Left to run, the standing WiFi factor alone would beep the
+          panel for a factor that is hours old.
+      # The activity trail. Names people and factor kinds, never a credential:
+      # no PIN, no card number. Written before the decision so the logbook
+      # shows the reasoning even when nothing opens.
+      - action: logbook.log
+        data:
+          name: Entrance
+          message: >-
+            {{ subject }}: {{ factors | join(' + ') }}
+            = {{ total }} factor{{ 's' if total != 1 else '' }}
+            {%- if not is_state('lock.door_lock', 'locked') %}
+            - door is already {{ states('lock.door_lock') }}, nothing to do
+            {%- elif total >= required %} - unlocking
+            {%- else %} - waiting for a second factor
+            {%- endif %}
+          entity_id: sensor.entrance_pending_factors
+      - choose:
+          - alias: Door is not locked - there is nothing for this engine to do
+            conditions:
+              - condition: not
+                conditions:
+                  - condition: state
+                    entity_id: lock.door_lock
+                    state: locked
+            sequence:
+              # The lock is already open, which is what the person wanted, so
+              # green is the honest signal. Staying silent here reads as a
+              # dead panel and leaves them standing at an unlocked door.
+              #
+              # Once per open stretch, though. This used to fire on every
+              # incoming factor, so a face standing in front of the camera
+              # beeped the panel over and over at a door that was already
+              # open. Whoever presented a credential still gets their answer.
+              - if:
+                  - alias: A presented credential, or the first passive factor since the door opened
+                    condition: template
+                    value_template: "{{ from_panel or not acked_since_unlock }}"
+                then:
+                  - if:
+                      - alias: The door itself is shut
+                        condition: state
+                        entity_id: binary_sensor.entrance_door_opening
+                        state: "off"
+                    then:
+                      - action: esphome.entrance_mfa_feedback_granted
+                        continue_on_error: true
+                    alias: Answer on the panel only while the door can still hide its state
+                    note: >-
+                      A door standing open says "not locked" better than any
+                      LED can, and whoever it is saying it to has already
+                      walked through. The stretch is still marked answered
+                      below, so it does not collect a belated pulse once the
+                      door swings shut.
+                  - alias: Record that this open stretch has been answered
+                    action: input_datetime.set_datetime
+                    target:
+                      entity_id: input_datetime.entrance_last_panel_ack
+                    data:
+                      timestamp: "{{ now().timestamp() }}"
+              - if:
+                  - alias: Somebody presented a credential
+                    condition: template
+                    value_template: "{{ from_panel }}"
+                then:
+                  - event: entrance_access
+                    event_data:
+                      person: "{{ subject }}"
+                      name: "{{ name }}"
+                      guest: "{{ is_guest }}"
+                      factors: "{{ factors }}"
+                      result: already_unlocked
+              - stop: Door is not locked
+          - alias: Enough factors - open the door
+            conditions:
+              - alias: Two for a person, one for a guest code
+                condition: template
+                value_template: "{{ total >= required }}"
+            sequence:
+              - action: lock.unlock
+                target:
+                  entity_id: lock.door_lock
+                continue_on_error: true
+              - alias: Give the lock a moment to report back
+                wait_template: "{{ is_state('lock.door_lock', 'unlocked') }}"
+                timeout:
+                  seconds: 10
+                continue_on_timeout: true
+              - choose:
+                  - alias: It opened
+                    conditions:
+                      - condition: state
+                        entity_id: lock.door_lock
+                        state: unlocked
+                    sequence:
+                      - action: logbook.log
+                        data:
+                          name: Entrance
+                          message: "Door unlocked for {{ subject }}"
+                          entity_id: lock.door_lock
+                      # feedback_granted pulses the green LED for 4 s and stops.
+                      # The device docs suggest instead holding the LED on for
+                      # as long as the lock is open. That is deliberately NOT
+                      # done here: a lit LED on the outside of the door would
+                      # advertise "this door is unlocked" to anyone crossing the
+                      # hallway, for the full two minutes before it re-locks.
+                      # The pulse confirms the decision to the person who just
+                      # authenticated and tells nobody else anything.
+                      - action: esphome.entrance_mfa_feedback_granted
+                        continue_on_error: true
+                      - alias: This grant is the answer for the open stretch it starts
+                        action: input_datetime.set_datetime
+                        target:
+                          entity_id: input_datetime.entrance_last_panel_ack
+                        data:
+                          timestamp: "{{ now().timestamp() }}"
+                      - alias: Stamp the marker the MFA re-lock keys off
+                        action: input_datetime.set_datetime
+                        target:
+                          entity_id: input_datetime.entrance_last_mfa_unlock
+                        data:
+                          timestamp: "{{ now().timestamp() }}"
+                      # Only a door this code actually opened is a use. One
+                      # presented at a door that was already open is announced
+                      # above but costs the guest nothing.
+                      - if:
+                          - alias: It was a guest code
+                            condition: template
+                            value_template: "{{ is_guest }}"
+                        then:
+                          - alias: Count the use
+                            action: input_number.increment
+                            target:
+                              entity_id: "input_number.entrance_{{ subject }}"
+                            continue_on_error: true
+                      - event: entrance_access
+                        event_data:
+                          person: "{{ subject }}"
+                          name: "{{ name }}"
+                          guest: "{{ is_guest }}"
+                          factors: "{{ factors }}"
+                          result: granted
+                      - alias: Spend the factors so the same pair cannot re-open the door
+                        event: entrance_factor_clear
+                        event_data:
+                          person: "{{ subject }}"
+                default:
+                  # A failed unlock must never look like a success from
+                  # outside - the panel would show green on a locked door.
+                  # Telling a person about it is the house's call, made on the
+                  # unlock_failed outcome below.
+                  - action: logbook.log
+                    data:
+                      name: Entrance
+                      message: >-
+                        UNLOCK FAILED for {{ subject }} - authorised, but the
+                        lock did not open
+                      entity_id: lock.door_lock
+                  - action: esphome.entrance_mfa_feedback_denied
+                    continue_on_error: true
+                  - event: entrance_access
+                    event_data:
+                      person: "{{ subject }}"
+                      name: "{{ name }}"
+                      guest: "{{ is_guest }}"
+                      factors: "{{ factors }}"
+                      result: unlock_failed
+                      reason: the lock did not report unlocked within 10 seconds
+          - alias: One factor so far - acknowledge and wait for a second
+            conditions:
+              - condition: template
+                value_template: "{{ total == 1 }}"
+              # Same rule as the branch above: a face the camera keeps
+              # re-reporting chirps once, not once per frame. A credential
+              # presented again is a person asking again, and is answered
+              # again - going quiet on them reads as a dead panel.
+              - alias: Not a passive factor we are staying quiet about
+                condition: template
+                value_template: "{{ from_panel or not is_repeat }}"
+            sequence:
+              - action: esphome.entrance_mfa_feedback_pending
+                continue_on_error: true
+
+  # ===========================================================================
+  #  Factor sources
+  # ===========================================================================
+  - id: entrance_mfa_pin
+    alias: "Entrance: PIN entered"
+    description: >-
+      The panel accepts 4 digits and up; the 6-digit minimum is enforced here.
+      Raising pin_min_length on the ESP32 would move the check to the panel and
+      save the round trip, but needs a re-flash.
+    mode: queued
+    max: 5
+    triggers:
+      - trigger: event
+        event_type: esphome.entrance_pin
+    actions:
+      - variables:
+          pin_map: !secret entrance_pins
+          # A JSON object is also a valid Python dict literal, and Home
+          # Assistant parses rendered template results into native types - so
+          # the secret arrives here already a dict about as often as a string.
+          # Accept either rather than guessing.
+          pin_lookup: >-
+            {{ pin_map if pin_map is mapping
+               else (pin_map | string | from_json(default={})) }}
+          # The string conversion on the code is inlined for the same reason: a
+          # variable holding "123456" comes back as the integer 123456, which
+          # fails `| length` and never matches the string keys in the map.
+          person: >-
+            {{ pin_lookup.get(trigger.event.data.code | string, '')
+               if (trigger.event.data.code | string | length) >= 6 else '' }}
+      - choose:
+          - conditions:
+              - alias: Long enough, and a PIN we know
+                condition: template
+                value_template: "{{ person != '' }}"
+            sequence:
+              - action: logbook.log
+                data:
+                  name: Entrance
+                  message: "PIN entered - {{ person }}"
+                  entity_id: sensor.entrance_pending_factors
+              - action: script.entrance_offer_factor
+                data:
+                  factor: pin
+                  person: "{{ person }}"
+                  from_panel: true
+        default:
+          - variables:
+              reason: >-
+                {{ 'too short, minimum is 6 digits'
+                   if (trigger.event.data.code | string | length) < 6
+                   else 'not recognised' }}
+          # Says why it failed without ever writing the code itself.
+          - action: logbook.log
+            data:
+              name: Entrance
+              message: "PIN entered - {{ reason }}"
+              entity_id: sensor.entrance_pending_factors
+          - action: esphome.entrance_mfa_feedback_denied
+            continue_on_error: true
+          # A PIN nobody owns is a guess, and the brute-force lockout counts it.
+          - event: entrance_access
+            event_data:
+              person: ""
+              name: ""
+              guest: false
+              factors: [pin]
+              result: refused
+              reason: "{{ reason }}"
+
+  - id: entrance_mfa_card
+    alias: "Entrance: RFID card scanned"
+    mode: queued
+    max: 5
+    triggers:
+      - trigger: event
+        event_type: esphome.entrance_tag
+    actions:
+      - variables:
+          card_map: !secret entrance_cards
+          # Same shape question as the PIN map - see "Entrance: PIN entered".
+          card_lookup: >-
+            {{ card_map if card_map is mapping
+               else (card_map | string | from_json(default={})) }}
+          person: >-
+            {{ card_lookup.get(trigger.event.data.tag | string, '') }}
+      - choose:
+          - conditions:
+              - condition: template
+                value_template: "{{ person != '' }}"
+            sequence:
+              - action: logbook.log
+                data:
+                  name: Entrance
+                  message: "Card scanned - {{ person }}"
+                  entity_id: sensor.entrance_pending_factors
+              - action: script.entrance_offer_factor
+                data:
+                  factor: tag
+                  person: "{{ person }}"
+                  from_panel: true
+        default:
+          # The card number is a credential, so it is not logged. Read it off
+          # sensor.entrance_last_scanned_card with Card Enrollment Mode on.
+          - action: logbook.log
+            data:
+              name: Entrance
+              message: "Card scanned - not in the card map"
+              entity_id: sensor.entrance_pending_factors
+          - action: esphome.entrance_mfa_feedback_denied
+            continue_on_error: true
+          # A card nobody owns is a guess, and the brute-force lockout counts it.
+          - event: entrance_access
+            event_data:
+              person: ""
+              name: ""
+              guest: false
+              factors: [tag]
+              result: refused
+              reason: not in the card map
+
+  - id: entrance_mfa_fingerprint
+    alias: "Entrance: fingerprint matched"
+    description: >-
+      A matched fingerprint is not a grant - the R503 only reports which
+      template matched. Confidence gates an obviously weak read; it is a sanity
+      check, not the authorisation.
+    mode: queued
+    max: 5
+    triggers:
+      - trigger: event
+        event_type: esphome.entrance_fingerprint
+    actions:
+      - variables:
+          people: "{{ state_attr('sensor.entrance_people', 'people') or {} }}"
+          fid: "{{ trigger.event.data.finger_id | int(-1) }}"
+          person: >-
+            {{ (people | dictsort
+                       | selectattr('1.fingers', 'contains', fid)
+                       | map(attribute='0') | first) | default('', true)
+               if trigger.event.data.confidence | int(0) > 60 else '' }}
+      - choose:
+          - conditions:
+              - alias: Slot maps to a person, and the read was strong enough
+                condition: template
+                value_template: "{{ person != '' }}"
+            sequence:
+              - action: logbook.log
+                data:
+                  name: Entrance
+                  message: >-
+                    Fingerprint matched - {{ person }} (slot {{ fid }},
+                    confidence {{ trigger.event.data.confidence | int(0) }})
+                  entity_id: sensor.entrance_pending_factors
+              - action: script.entrance_offer_factor
+                data:
+                  factor: finger
+                  person: "{{ person }}"
+                  from_panel: true
+        default:
+          - variables:
+              reason: >-
+                {{ 'confidence too low at ' ~ (trigger.event.data.confidence | int(0))
+                   if trigger.event.data.confidence | int(0) <= 60
+                   else 'slot is not in the registry' }}
+          # Slot numbers are not credentials - logging them is how you find a
+          # finger that is enrolled on the reader but missing from the registry.
+          - action: logbook.log
+            data:
+              name: Entrance
+              message: "Fingerprint matched slot {{ fid }} - {{ reason }}"
+              entity_id: sensor.entrance_pending_factors
+          - action: esphome.entrance_mfa_feedback_denied
+            continue_on_error: true
+          # Nobody's finger, as far as the engine knows - counted as a guess.
+          - event: entrance_access
+            event_data:
+              person: ""
+              name: ""
+              guest: false
+              factors: [finger]
+              result: refused
+              reason: "{{ reason }}"
+
+  - id: entrance_mfa_fingerprint_unmatched
+    alias: "Entrance: fingerprint matched nobody"
+    description: >-
+      The panel answers a finger that matches no stored template itself, with a
+      sound of its own. What is left for here is the logbook, and announcing it
+      so the brute-force lockout can count it. Misplaced and invalid reads are
+      the reader failing to read a finger, not a wrong one, and are left alone.
+    mode: queued
+    max: 5
+    triggers:
+      - trigger: event
+        event_type: esphome.entrance_fingerprint_rejected
+        event_data:
+          reason: unmatched
+    actions:
+      - action: logbook.log
+        data:
+          name: Entrance
+          message: Fingerprint matched no stored finger
+          entity_id: sensor.entrance_pending_factors
+      - event: entrance_access
+        event_data:
+          person: ""
+          name: ""
+          guest: false
+          factors: [finger]
+          result: refused
+          reason: matched no stored finger
+
+  - id: entrance_mfa_face
+    alias: "Entrance: face recognised"
+    description: >-
+      Frigate publishes a recognised face on frigate/tracked_object_update. The
+      integration's Last Recognized Face sensor is not used: it exposes no
+      score, and it latches on Unknown.
+    mode: queued
+    max: 5
+    triggers:
+      - trigger: mqtt
+        topic: frigate/tracked_object_update
+        value_template: "{{ value_json.type }}"
+        payload: face
+    conditions:
+      # Checked here rather than left to the funnel, so that while the face
+      # factor is off this does not even run: Frigate reports every face many
+      # times over, and each would otherwise leave a trace and a logbook line.
+      - condition: state
+        entity_id: input_boolean.entrance_factor_face
+        state: "on"
+      - alias: Front door only, and a confident named match
+        condition: template
+        value_template: >-
+          {{ trigger.payload_json.camera == 'front_door'
+             and trigger.payload_json.score | float(0) >= 0.85
+             and trigger.payload_json.name | default('', true) not in ['', 'Unknown'] }}
+    actions:
+      - variables:
+          people: "{{ state_attr('sensor.entrance_people', 'people') or {} }}"
+          person: >-
+            {{ (people | dictsort
+                       | selectattr('1.face', 'eq', trigger.payload_json.name)
+                       | map(attribute='0') | first) | default('', true) }}
+      - action: logbook.log
+        data:
+          name: Entrance
+          message: >-
+            Face recognised - {{ trigger.payload_json.name }}
+            (score {{ trigger.payload_json.score | float(0) | round(2) }})
+            {{- '' if person != '' else ', but that name is not in the registry' }}
+          entity_id: sensor.entrance_pending_factors
+      # No denial beep here: a stranger walking past the camera should not make
+      # the panel react. Only credentials actually presented get feedback.
+      - alias: A face we have in the registry
+        condition: template
+        value_template: "{{ person != '' }}"
+      - action: script.entrance_offer_factor
+        data:
+          factor: face
+          person: "{{ person }}"
+          from_panel: false
+
+  # ===========================================================================
+  #  Re-lock
+  # ===========================================================================
+  #  The engine re-locks what it unlocked and relies on no other automation for
+  #  it: a house's own re-lock has conditions of its own (who arrived, what
+  #  time it is) that need not hold when this engine is the one that opened
+  #  the door. Both end at lock.lock, which is idempotent, so any overlap is
+  #  harmless.
+  # ===========================================================================
+  - id: entrance_mfa_relock
+    alias: "Entrance: MFA re-lock"
+    mode: single
+    triggers:
+      - alias: Door has been shut again for 30 seconds
+        trigger: state
+        entity_id: binary_sensor.entrance_door_opening
+        to: "off"
+        for:
+          seconds: 30
+      - alias: Unlocked for 2 minutes and nobody came in
+        trigger: state
+        entity_id: lock.door_lock
+        to: unlocked
+        for:
+          minutes: 2
+    conditions:
+      - condition: state
+        entity_id: lock.door_lock
+        state: unlocked
+      - condition: state
+        entity_id: binary_sensor.entrance_door_opening
+        state: "off"
+      - alias: Only re-lock a door this engine opened in the last 10 minutes
+        condition: template
+        value_template: >-
+          {{ now().timestamp()
+             - (state_attr('input_datetime.entrance_last_mfa_unlock', 'timestamp')
+                | float(0)) < 600 }}
+    actions:
+      - action: logbook.log
+        data:
+          name: Entrance
+          message: "Re-locking the door after an MFA unlock"
+          entity_id: lock.door_lock
+      - action: lock.lock
+        target:
+          entity_id: lock.door_lock
+
+  # ===========================================================================
+  #  Brute-force lockout
+  # ===========================================================================
+  #  What counts, and why a lockout is a timer rather than the factor's switch:
+  #  "Brute-force lockout" at the top of this file. Its three numbers - five
+  #  wrong, ten quiet minutes, an hour - are set here, once each.
+  # ===========================================================================
+  - id: entrance_mfa_lockout
+    alias: "Entrance: lock a factor out after five wrong credentials"
+    description: >-
+      Counts credentials that belong to nobody, per factor. The fifth locks that
+      factor out for an hour, and says so on entrance_lockout_started.
+    mode: queued
+    max: 20
+    triggers:
+      - trigger: event
+        event_type: entrance_access
+        event_data:
+          result: refused
+          person: ""
+    variables:
+      factor: "{{ trigger.event.data.factors[0] }}"
+      wrong: "counter.entrance_wrong_{{ factor }}"
+      lockout: "timer.entrance_lockout_{{ factor }}"
+      limit: 5
+    conditions:
+      # Nothing is counted while the factor is out of play anyway: it can guess
+      # nothing, and a lockout that is running is not extended by more of it.
+      - alias: A factor that can be locked out, switched on, and not locked out already
+        condition: template
+        value_template: >-
+          {{ is_state(lockout, 'idle')
+             and is_state('input_boolean.entrance_factor_' ~ factor, 'on') }}
+    actions:
+      - action: counter.increment
+        target:
+          entity_id: "{{ wrong }}"
+      - if:
+          - alias: That was the fifth
+            condition: template
+            value_template: "{{ states(wrong) | int(0) >= limit }}"
+        then:
+          - action: timer.start
+            target:
+              entity_id: "{{ lockout }}"
+            data:
+              duration: "01:00:00"
+          - action: counter.reset
+            target:
+              entity_id: "{{ wrong }}"
+          - action: logbook.log
+            data:
+              name: Entrance
+              message: "{{ factor }} locked out for an hour after {{ limit }} wrong attempts"
+              entity_id: "{{ lockout }}"
+          - event: entrance_lockout_started
+            event_data:
+              factor: "{{ factor }}"
+              attempts: "{{ limit }}"
+              until: "{{ state_attr(lockout, 'finishes_at') }}"
+
+  - id: entrance_mfa_lockout_forget
+    alias: "Entrance: forget wrong credentials after ten quiet minutes"
+    description: >-
+      A typo or two is not an attack: the count starts again once a factor has
+      had no wrong credential for ten minutes.
+    mode: queued
+    triggers:
+      - trigger: state
+        entity_id:
+          - counter.entrance_wrong_pin
+          - counter.entrance_wrong_tag
+          - counter.entrance_wrong_finger
+        for: "00:10:00"
+    conditions:
+      - alias: There is something to forget
+        condition: template
+        value_template: "{{ trigger.to_state.state | int(0) > 0 }}"
+    actions:
+      - action: counter.reset
+        target:
+          entity_id: "{{ trigger.entity_id }}"
+
+  - id: entrance_mfa_lockout_over
+    alias: "Entrance: a factor's lockout is over"
+    description: >-
+      However the timer stopped - it ran out, or somebody cancelled or finished
+      it - the factor is back already. This only writes it down and says so on
+      entrance_lockout_ended.
+    mode: queued
+    triggers:
+      - trigger: state
+        entity_id:
+          - timer.entrance_lockout_pin
+          - timer.entrance_lockout_tag
+          - timer.entrance_lockout_finger
+        from:
+          - active
+          - paused
+        to: idle
+    actions:
+      - variables:
+          factor: "{{ trigger.entity_id | replace('timer.entrance_lockout_', '') }}"
+      - action: logbook.log
+        data:
+          name: Entrance
+          message: "{{ factor }} lockout over"
+          entity_id: "{{ trigger.entity_id }}"
+      - event: entrance_lockout_ended
+        event_data:
+          factor: "{{ factor }}"

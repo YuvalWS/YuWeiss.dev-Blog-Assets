@@ -1,0 +1,8 @@
+# Regexes for known false positives of the privacy pre-commit scan.
+# Each is matched against the flagged text and its whole line. Keep them narrow.
+^MODEL_SECRETS="gemini-
+generateContent\?key=\$\{API_KEY\}
+user\.email="bot@ha\.io"
+ci-placeholder
+PRIVATE KEY-----\\nMIIEowIBAAKCAQEAplaceholder\\n
+EUI64\.convert\("00:11:22:33:44:55:66:77"\)

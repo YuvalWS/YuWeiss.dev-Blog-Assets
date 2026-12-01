@@ -1,0 +1,50 @@
+# =============================================================================
+#  Entrance MFA - the people who live here  (EXAMPLE - rename to entrance_people.yaml)
+# =============================================================================
+#  Configuration for the engine in packages/entrance_mfa.yaml: who exists, and
+#  which non-secret credentials they hold. Each key is a person, and each
+#  person needs two factors to get in.
+#
+#    enabled   false revokes every credential the person holds, at once
+#    fingers   fingerprint slots on the panel's R503
+#    face      the name Frigate's face recognition reports for them
+#    presence  a binary sensor that is on while their phone is on the WiFi
+#
+#  PINs and card numbers are NOT here - they are credentials in their own
+#  right, so they live in packages/secrets.yaml (git-ignored; copy
+#  secrets.yaml.example) as `entrance_pins` / `entrance_cards`, each mapping a
+#  code to one of the keys below. Fingerprint slots are safe in git: they are
+#  bare indices 0-199 that anyone could enumerate, and are worthless without
+#  the finger.
+#
+#  Edit this dict, then reload with
+#  Developer Tools > YAML > Template entities. No restart needed.
+# =============================================================================
+
+template:
+  - sensor:
+      - name: Entrance People
+        unique_id: entrance_people
+        icon: mdi:account-key
+        # State is a constant on purpose: everything useful is in the
+        # attribute, and a template sensor cannot compute its state from its
+        # own attribute without lagging a render behind.
+        state: "ok"
+        attributes:
+          people: >-
+            {{
+              {
+                'me': {
+                  'enabled': true,
+                  'fingers': [0, 1, 2, 3],
+                  'face': 'Me',
+                  'presence': 'binary_sensor.is_me_home'
+                },
+                'partner': {
+                  'enabled': true,
+                  'fingers': [10, 11, 12, 13],
+                  'face': 'Partner',
+                  'presence': 'binary_sensor.is_partner_home'
+                }
+              }
+            }}

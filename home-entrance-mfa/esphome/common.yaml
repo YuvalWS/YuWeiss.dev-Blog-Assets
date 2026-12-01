@@ -1,0 +1,43 @@
+# Common configuration shared by ESPHome devices in this project.
+# Include with:  packages: { common: !include common.yaml }
+#
+# Adapted from ../ESP Air Quality/common.yaml, with two access-control changes:
+#   * the web server is behind HTTP auth (it exposes entity state and actions)
+#   * time comes from Home Assistant, so the device needs no outbound NTP
+
+api:
+  encryption:
+    key: !secret api_encryption_key
+
+ota:
+  - platform: esphome
+    password: !secret ota_password
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+
+  # ESPHome defaults the ESP32 to LIGHT power save, which parks the radio
+  # between DTIM beacons and pushes round-trip latency to 150-250 ms. On a
+  # mains-powered access panel that trade is backwards: it delays every unlock
+  # by a fifth of a second and makes OTA uploads fail on acknowledge timeouts.
+  # NONE costs roughly 20 mA, which this device has no reason to save.
+  power_save_mode: NONE
+
+  # Fallback hotspot if the IoT SSID is unreachable. Without it, a WiFi outage
+  # would leave no way to reach the device short of pulling it off the wall.
+  ap:
+    ssid: "Entrance Fallback"
+    password: !secret ap_password
+
+captive_portal:
+
+web_server:
+  port: 80
+  auth:
+    username: !secret web_username
+    password: !secret web_password
+
+time:
+  - platform: homeassistant
+    id: time_ha

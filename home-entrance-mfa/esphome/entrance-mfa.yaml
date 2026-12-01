@@ -1,0 +1,873 @@
+# =============================================================================
+#  Entrance MFA — ESP32 sensor hub for the front door
+# =============================================================================
+#  The ESP32 is deliberately a DUMB SENSOR HUB. It collects credentials and
+#  forwards them to Home Assistant as events. It owns no relay and makes no
+#  access decision, so destroying or shorting this box cannot open the door.
+#
+#  Every peripheral is optional at runtime: a missing fingerprint reader or an
+#  unplugged keypad degrades that one input and leaves the rest working.
+#  The pin map is below. The keypad's 5 V Wiegand lines need level shifting
+#  (a resistor to ground on each line at the ESP32 end is enough).
+# =============================================================================
+
+substitutions:
+  device_name: entrance-mfa
+  friendly_name: "Entrance"
+
+  # Build directory root. esp-idf cannot build inside a path containing spaces
+  # and this project lives in "ESP Entrance System", so the build tree has to
+  # sit elsewhere. Read from the environment so the repo carries no local path:
+  # USERPROFILE is set by Windows. On Linux/macOS export it, or swap the tag
+  # for a literal path.
+  build_root: !env_var USERPROFILE
+
+  # DEBUG is right for bring-up: it prints raw Wiegand frames and decoded keys.
+  # Use DEBUG only while bringing up the hardware — at DEBUG the PIN digits and
+  # card numbers appear in the serial/API/web log stream in the clear.
+  log_level: INFO
+
+  # ---- Pin map --------------------------------------------------------------
+  pin_wiegand_d0: GPIO34      # keypad GREEN  — input only, via level shifter
+  pin_wiegand_d1: GPIO35      # keypad WHITE  — input only, via level shifter
+  pin_keypad_led: GPIO25      # keypad BROWN  — green LED, active low
+  pin_keypad_buzzer: GPIO26   # keypad YELLOW — buzzer, active low
+  pin_fp_tx: GPIO17           # -> R503 RXD
+  pin_fp_rx: GPIO16           # <- R503 TXD
+  pin_fp_touch: GPIO4         # <- R503 WAKEUP (low = finger present)
+  pin_tamper: GPIO27          # tamper switch NC contact -> 3.3V
+  pin_bell: GPIO33            # keypad PINK pair, dry contact to GND (optional)
+
+  # ---- PIN entry behaviour --------------------------------------------------
+  pin_min_length: "4"
+  pin_max_length: "10"
+  pin_entry_timeout: 15s
+
+  # Enrollment has no timeout of its own: ESPHome's update() returns early
+  # forever while no finger is present, so a started-and-abandoned enrollment
+  # would sit armed until reboot. This watchdog cancels it.
+  enroll_timeout: 90s
+
+esphome:
+  name: ${device_name}
+  friendly_name: ${friendly_name}
+  build_path: ${build_root}/.esphome-builds/${device_name}
+  on_boot:
+    - priority: -100
+      then:
+        - script.execute: fb_idle
+        - text_sensor.template.publish:
+            id: last_tag
+            state: "hidden - turn on Card Enrollment Mode"
+
+esp32:
+  board: esp32dev
+  framework:
+    type: esp-idf
+
+packages:
+  common: !include common.yaml
+
+logger:
+  level: ${log_level}
+
+# Which continuous pattern the R503's aura ring is currently showing, so the
+# feedback scripts can skip re-sending one it already has. Every aura command is
+# a blocking UART round trip, and fb_idle runs after every single interaction.
+# -1 means "unknown", set after any one-shot flash so the next state re-sends.
+globals:
+  - id: aura_mode
+    type: int
+    initial_value: '-1'
+
+# =============================================================================
+#  Fingerprint reader — Grow R503 (UART, 3.3 V)
+# =============================================================================
+uart:
+  - id: uart_fp
+    tx_pin: ${pin_fp_tx}
+    rx_pin: ${pin_fp_rx}
+    baud_rate: 57600          # R503 factory default (parameter N=6)
+
+fingerprint_grow:
+  id: fp
+  uart_id: uart_fp
+
+  # WAKEUP / touch-detect line. This is NOT here to save power — the board is
+  # mains fed. It is here so that:
+  #   * update() is a single digital_read while no finger is present, instead
+  #     of a GetImg round trip over UART every cycle;
+  #   * on_finger_scan_start fires the instant a finger lands, so the aura LED
+  #     reacts immediately instead of after the first capture;
+  #   * "finger removed" is detected without an extra image scan.
+  # Internal pull-up so an unplugged reader reads "no finger" instead of noise.
+  sensing_pin:
+    number: ${pin_fp_touch}
+    mode:
+      input: true
+      pullup: true
+
+  # No sensor_power_pin on purpose: power gating would cost a GPIO, add the
+  # R503's mandatory 2 s off-time plus ~50 ms boot delay to the first scan, and
+  # save 20 mA on a device that is permanently powered. See README.
+  update_interval: 250ms
+
+  on_finger_scan_start:
+    - script.execute: fb_scanning
+
+  on_finger_scan_matched:
+    - script.execute:
+        id: fb_pending
+        channel: 1
+    - homeassistant.event:
+        event: esphome.entrance_fingerprint
+        data:
+          device: ${device_name}
+        variables:
+          finger_id: !lambda return finger_id;
+          confidence: !lambda return confidence;
+        data_template:
+          finger_id: "{{ finger_id }}"
+          confidence: "{{ confidence }}"
+
+  on_finger_scan_unmatched:
+    - script.execute: fb_unmatched
+    - homeassistant.event:
+        event: esphome.entrance_fingerprint_rejected
+        data:
+          device: ${device_name}
+          reason: unmatched
+
+  on_finger_scan_misplaced:
+    - script.execute: fb_retry
+    - homeassistant.event:
+        event: esphome.entrance_fingerprint_rejected
+        data:
+          device: ${device_name}
+          reason: misplaced
+
+  on_finger_scan_invalid:
+    - script.execute: fb_retry
+    - homeassistant.event:
+        event: esphome.entrance_fingerprint_rejected
+        data:
+          device: ${device_name}
+          reason: invalid
+
+  on_enrollment_scan:
+    - lambda: id(aura_mode) = -1;
+    - fingerprint_grow.aura_led_control:
+        state: FLASHING
+        speed: 20
+        color: BLUE
+        count: 2
+
+  on_enrollment_done:
+    - script.stop: enroll_watchdog
+    - script.execute: fb_granted
+    - homeassistant.event:
+        event: esphome.entrance_enrollment
+        data:
+          device: ${device_name}
+          result: done
+        variables:
+          finger_id: !lambda return finger_id;
+        data_template:
+          finger_id: "{{ finger_id }}"
+
+  # Also reached by cancel_enroll, which calls finish_enrollment(1) — so a
+  # manual cancel and a watchdog timeout both surface here as "failed".
+  on_enrollment_failed:
+    - script.stop: enroll_watchdog
+    - script.execute: fb_denied
+    - homeassistant.event:
+        event: esphome.entrance_enrollment
+        data:
+          device: ${device_name}
+          result: failed
+        variables:
+          finger_id: !lambda return finger_id;
+        data_template:
+          finger_id: "{{ finger_id }}"
+
+# =============================================================================
+#  Keypad + RFID — A6-MF-W in Wiegand reader mode (6# 7#)
+# =============================================================================
+#  Card frames arrive as on_tag (26/34/37-bit are decoded with parity checks).
+#  Key presses arrive as key events and are assembled by the key_collector.
+#  on_raw logs everything, including frame widths ESPHome cannot decode — leave
+#  it in until the card format is confirmed. See docs/KEYPAD-SETUP.md.
+# =============================================================================
+wiegand:
+  - id: keypad
+    d0: ${pin_wiegand_d0}
+    d1: ${pin_wiegand_d1}
+
+    on_raw:
+      - logger.log:
+          level: INFO
+          format: "Wiegand raw frame: %u bits, value 0x%llX"
+          args: [bits, value]
+
+    on_tag:
+      - script.execute:
+          id: fb_pending
+          channel: 2
+      - homeassistant.event:
+          event: esphome.entrance_tag
+          data:
+            device: ${device_name}
+          variables:
+            tag: !lambda return x;
+          data_template:
+            tag: "{{ tag }}"
+      # Only surface the card number as an entity while enrolling, so card IDs
+      # do not accumulate in the Home Assistant recorder during normal use.
+      - if:
+          condition:
+            switch.is_on: sw_enrollment_mode
+          then:
+            - text_sensor.template.publish:
+                id: last_tag
+                state: !lambda return x;
+
+key_collector:
+  - id: pin_pad
+    source_id: keypad
+    min_length: ${pin_min_length}
+    max_length: ${pin_max_length}
+    end_keys: "#"
+    end_key_required: true
+    clear_keys: "*"
+    timeout: ${pin_entry_timeout}
+
+    # key_collector calls clear() after a completed result and after the clear
+    # key, and clear() fires on_progress a second time with an empty buffer.
+    # Without this guard, pressing '#' chirps twice: once for the result and
+    # once for the clear. Beep only when a digit was actually added.
+    on_progress:
+      - if:
+          condition:
+            lambda: return !x.empty();
+          then:
+            - script.execute: fb_keypress
+
+    on_result:
+      - script.execute:
+          id: fb_pending
+          channel: 2
+      - homeassistant.event:
+          event: esphome.entrance_pin
+          data:
+            device: ${device_name}
+          variables:
+            code: !lambda return x;
+          data_template:
+            code: "{{ code }}"
+
+    on_timeout:
+      - script.execute: fb_denied
+      - homeassistant.event:
+          event: esphome.entrance_pin_timeout
+          data:
+            device: ${device_name}
+
+# =============================================================================
+#  Feedback outputs
+# =============================================================================
+#  The A6-MF-W drives its green LED (brown) and buzzer (yellow) low-side, so
+#  both pins are open-drain + inverted: turn_on pulls the wire to ground,
+#  turn_off floats it. The ESP32 never drives these lines high, which is what
+#  keeps it safe if the reader pulls them up above 3.3 V.
+#
+#  If you measured brown or yellow above 3.3 V at rest, put a small N-MOSFET
+#  (2N7000/BSS138) on that line as a low-side switch and change that pin to
+#  `mode: OUTPUT` with `inverted: false` — the MOSFET does the inverting.
+# =============================================================================
+output:
+  - platform: gpio
+    id: out_keypad_led
+    pin:
+      number: ${pin_keypad_led}
+      mode: OUTPUT_OPEN_DRAIN
+      inverted: true
+
+  - platform: gpio
+    id: out_keypad_buzzer
+    pin:
+      number: ${pin_keypad_buzzer}
+      mode: OUTPUT_OPEN_DRAIN
+      inverted: true
+
+# =============================================================================
+#  Feedback scripts
+# =============================================================================
+#  Every aura-LED action is guarded on !id(fp)->is_failed(). Without the guard,
+#  a disconnected R503 would make each feedback call block the main loop for a
+#  full second waiting on a UART reply that never comes.
+# =============================================================================
+script:
+  # Every sound in this file goes through here, so the Buzzer switch silences
+  # the whole device in one place rather than being checked in eight scripts.
+  # channel 0 = key presses, 1 = fingerprint, 2 = access decision.
+  # Access decisions ignore both switches: "the door opened" is not something
+  # you should be able to silence by accident.
+  - id: buzz
+    parameters:
+      channel: int
+      count: int
+      on_ms: int
+      off_ms: int
+    mode: restart
+    then:
+      - if:
+          condition:
+            lambda: |-
+              if (channel == 0) return id(sw_buzzer_keys).state;
+              if (channel == 1) return id(sw_buzzer_fp).state;
+              return true;
+          then:
+            - repeat:
+                count: !lambda return count;
+                then:
+                  - output.turn_on: out_keypad_buzzer
+                  - delay: !lambda return on_ms;
+                  - output.turn_off: out_keypad_buzzer
+                  - delay: !lambda return off_ms;
+
+  # Single short chirp per key press.
+  - id: fb_keypress
+    mode: restart
+    then:
+      - script.execute:
+          id: buzz
+          channel: 0
+          count: 1
+          on_ms: 30
+          off_ms: 0
+
+  # A finger has landed; capture in progress.
+  #
+  # A touch that lifts again before the sensor produces any result fires no
+  # further event, so without the timeout the ring would stay purple until the
+  # next scan. Every script that follows a real scan stops this one first, so
+  # the timer can only expire when nothing happened.
+  - id: fb_scanning
+    mode: restart
+    then:
+      - if:
+          condition:
+            lambda: return !id(fp)->is_failed() && id(aura_mode) != 1;
+          then:
+            - lambda: id(aura_mode) = 1;
+            - fingerprint_grow.aura_led_control:
+                state: ALWAYS_ON
+                speed: 0
+                color: PURPLE
+                count: 0
+      - delay: 5s
+      - script.execute: fb_idle
+
+  # One factor accepted locally; Home Assistant now decides. Neutral, NOT a
+  # "door is open" signal — only fb_granted means that, and only HA calls it.
+  - id: fb_pending
+    parameters:
+      channel: int
+    mode: restart
+    then:
+      - script.stop: fb_scanning
+      - script.execute:
+          id: buzz
+          channel: !lambda return channel;
+          count: 1
+          on_ms: 60
+          off_ms: 0
+      - if:
+          condition:
+            lambda: return !id(fp)->is_failed() && id(aura_mode) != 2;
+          then:
+            - lambda: id(aura_mode) = 2;
+            - fingerprint_grow.aura_led_control:
+                state: BREATHING
+                speed: 60
+                color: CYAN
+                count: 0
+      - delay: 6s
+      - script.execute: fb_idle
+
+  # Home Assistant granted access.
+  #
+  # The terminal states below each stop the other timed scripts first. Without
+  # that, a still-running fb_pending would call fb_idle when its 6 s timer
+  # expires and cut a late grant — or worse, walk the panel back out of
+  # lockdown.
+  - id: fb_granted
+    mode: restart
+    then:
+      - script.stop: fb_pending
+      - script.stop: fb_denied
+      - script.stop: fb_retry
+      - script.stop: fb_unmatched
+      - script.stop: fb_scanning
+      - switch.turn_on: sw_entry_led
+      - if:
+          condition:
+            lambda: return !id(fp)->is_failed() && id(aura_mode) != 3;
+          then:
+            - lambda: id(aura_mode) = 3;
+            - fingerprint_grow.aura_led_control:
+                state: ALWAYS_ON
+                speed: 0
+                color: GREEN
+                count: 0
+      - script.execute:
+          id: buzz
+          channel: 2
+          count: 2
+          on_ms: 80
+          off_ms: 80
+      - delay: 4s
+      - switch.turn_off: sw_entry_led
+      - script.execute: fb_idle
+
+  # Access denied — three beeps, matching the reader's own failure pattern.
+  - id: fb_denied
+    mode: restart
+    then:
+      - script.stop: fb_pending
+      - script.stop: fb_granted
+      - script.stop: fb_retry
+      - script.stop: fb_unmatched
+      - script.stop: fb_scanning
+      # fb_granted may have been killed between turning the LED on and its
+      # own turn-off four seconds later, which would strand it lit.
+      - switch.turn_off: sw_entry_led
+      - if:
+          condition:
+            lambda: return !id(fp)->is_failed();
+          then:
+            - lambda: id(aura_mode) = -1;
+            - fingerprint_grow.aura_led_control:
+                state: FLASHING
+                speed: 25
+                color: RED
+                count: 3
+      - script.execute:
+          id: buzz
+          channel: 2
+          count: 3
+          on_ms: 120
+          off_ms: 120
+      - delay: 2s
+      - script.execute: fb_idle
+
+  # Finger read cleanly but matches no stored template. One long buzz, chosen to
+  # be unmistakably different from every short chirp above: this is the only
+  # sound that means "the sensor does not know you".
+  - id: fb_unmatched
+    mode: restart
+    then:
+      - script.stop: fb_pending
+      - script.stop: fb_scanning
+      - script.stop: fb_retry
+      - if:
+          condition:
+            lambda: return !id(fp)->is_failed() && id(aura_mode) != 5;
+          then:
+            - lambda: id(aura_mode) = 5;
+            - fingerprint_grow.aura_led_control:
+                state: ALWAYS_ON
+                speed: 0
+                color: RED
+                count: 0
+      - script.execute:
+          id: buzz
+          channel: 1
+          count: 1
+          on_ms: 600
+          off_ms: 0
+      - delay: 2s
+      - script.execute: fb_idle
+
+  # Bad capture — ask for another try without calling it a rejection.
+  - id: fb_retry
+    mode: restart
+    then:
+      - script.stop: fb_pending
+      - script.stop: fb_scanning
+      - script.execute:
+          id: buzz
+          channel: 1
+          count: 2
+          on_ms: 40
+          off_ms: 60
+      - if:
+          condition:
+            lambda: return !id(fp)->is_failed();
+          then:
+            - lambda: id(aura_mode) = -1;
+            - fingerprint_grow.aura_led_control:
+                state: FLASHING
+                speed: 30
+                color: YELLOW
+                count: 2
+      - delay: 2s
+      - script.execute: fb_idle
+
+  # Tamper tripped or Home Assistant put the system in lockdown. Silent on
+  # purpose: no audible cue for an attacker to calibrate against.
+  - id: fb_lockdown
+    mode: restart
+    then:
+      - script.stop: fb_pending
+      - script.stop: fb_granted
+      - script.stop: fb_denied
+      - script.stop: fb_retry
+      - script.stop: fb_unmatched
+      - script.stop: fb_scanning
+      - script.stop: buzz
+      - switch.turn_off: sw_entry_led
+      - output.turn_off: out_keypad_buzzer
+      - if:
+          condition:
+            lambda: return !id(fp)->is_failed() && id(aura_mode) != 7;
+          then:
+            - lambda: id(aura_mode) = 7;
+            - fingerprint_grow.aura_led_control:
+                state: BREATHING
+                speed: 100
+                color: RED
+                count: 0
+
+  # Single entry point for enrollment, so the device-page button and the Home
+  # Assistant action cannot drift apart — and so the watchdog is always armed.
+  - id: do_enroll
+    parameters:
+      slot: int
+      scans: int
+    mode: restart
+    then:
+      - if:
+          condition:
+            lambda: return !id(fp)->is_failed();
+          then:
+            - fingerprint_grow.enroll:
+                finger_id: !lambda return (uint16_t) slot;
+                num_scans: !lambda return (uint8_t) scans;
+            - script.execute: enroll_watchdog
+
+  # The R503 component has no enrollment timeout of its own. Without this, an
+  # enrollment started and then abandoned stays armed until the device reboots,
+  # and the next person to touch the sensor gets enrolled into that slot.
+  - id: enroll_watchdog
+    mode: restart
+    then:
+      - delay: ${enroll_timeout}
+      - logger.log:
+          level: WARN
+          format: "Enrollment abandoned for ${enroll_timeout}; cancelling"
+      - fingerprint_grow.cancel_enroll:
+
+  # Resting state.
+  #
+  # Deliberately does NOT touch the green LED. Home Assistant may be holding it
+  # on for as long as the lock is open, and this script runs after every key
+  # press and every scan — clearing it here would stamp on that within seconds.
+  # fb_granted ends its own pulse, and fb_lockdown clears it for real.
+  - id: fb_idle
+    mode: restart
+    then:
+      - output.turn_off: out_keypad_buzzer
+      - if:
+          condition:
+            lambda: return !id(fp)->is_failed() && id(aura_mode) != 0;
+          then:
+            - lambda: id(aura_mode) = 0;
+            - fingerprint_grow.aura_led_control:
+                state: BREATHING
+                speed: 150
+                color: BLUE
+                count: 0
+
+# =============================================================================
+#  Actions callable from Home Assistant
+# =============================================================================
+api:
+  actions:
+    # --- user feedback, driven by the HA access-rule engine ---
+    - action: feedback_granted
+      then:
+        - script.execute: fb_granted
+    - action: feedback_denied
+      then:
+        - script.execute: fb_denied
+    - action: feedback_pending
+      then:
+        - script.execute:
+            id: fb_pending
+            channel: 2
+    - action: feedback_lockdown
+      then:
+        - script.execute: fb_lockdown
+    - action: feedback_idle
+      then:
+        - script.execute: fb_idle
+
+    # --- fingerprint template management ---
+    - action: enroll_fingerprint
+      variables:
+        finger_id: int
+        num_scans: int
+      then:
+        - script.execute:
+            id: do_enroll
+            slot: !lambda return finger_id;
+            scans: !lambda return num_scans;
+    - action: cancel_enrollment
+      then:
+        - script.stop: enroll_watchdog
+        - if:
+            condition:
+              lambda: return !id(fp)->is_failed();
+            then:
+              - fingerprint_grow.cancel_enroll:
+    - action: delete_fingerprint
+      variables:
+        finger_id: int
+      then:
+        - if:
+            condition:
+              lambda: return !id(fp)->is_failed();
+            then:
+              - fingerprint_grow.delete:
+                  finger_id: !lambda return finger_id;
+    - action: delete_all_fingerprints
+      then:
+        - if:
+            condition:
+              lambda: return !id(fp)->is_failed();
+            then:
+              - fingerprint_grow.delete_all:
+
+# =============================================================================
+#  Entities
+# =============================================================================
+switch:
+  # Silences every sound the device makes, without affecting the LEDs. Defaults
+  # to on and survives a reboot, so turning it off is a deliberate act.
+  - platform: template
+    id: sw_buzzer_keys
+    name: "Keypad Buzzer on Key Presses"
+    icon: mdi:volume-high
+    entity_category: config
+    optimistic: true
+    # Defaults OFF because the reader beeps on its own for every key press and
+    # that cannot be disabled independently — 92# 0# would gate the buzzer
+    # hardware and silence the yellow wire too. Leaving ours off gives one beep
+    # per key instead of two. Turn it on only if the reader is ever silenced.
+    restore_mode: RESTORE_DEFAULT_OFF
+
+  - platform: template
+    id: sw_buzzer_fp
+    name: "Keypad Buzzer on FP Scan"
+    icon: mdi:volume-high
+    entity_category: config
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_ON
+
+  # The keypad green LED (brown wire). Exposed so Home Assistant can hold it on
+  # for as long as the lock is actually open, which a fixed-length pulse cannot.
+  # feedback_granted drives this same switch, so its 4 s pulse is visible in HA
+  # too and manual control and automatic use cannot get out of step.
+  - platform: output
+    id: sw_entry_led
+    name: "Keypad Green LED"
+    icon: mdi:led-on
+    output: out_keypad_led
+    restore_mode: ALWAYS_OFF
+
+  # Gates "Last Scanned Card". Card numbers are credentials, so they are kept
+  # out of the Home Assistant recorder unless you are actively enrolling.
+  # The sensor says which state it is in rather than sitting at "Unknown",
+  # because a blank reading looks identical to a broken reader.
+  - platform: template
+    id: sw_enrollment_mode
+    name: "Card Enrollment Mode"
+    icon: mdi:card-plus
+    entity_category: config
+    optimistic: true
+    restore_mode: ALWAYS_OFF
+    on_turn_on:
+      - text_sensor.template.publish:
+          id: last_tag
+          state: "ready - scan a card"
+    on_turn_off:
+      - text_sensor.template.publish:
+          id: last_tag
+          state: "hidden - turn on Card Enrollment Mode"
+
+# Slot selector for the two fingerprint buttons below. The R503 stores templates
+# by numeric index only — it has no idea who anyone is — so the slot number is
+# the whole identity and the slot-to-person map lives in Home Assistant.
+# Convention: slot = person_index * 10 + finger_index.
+number:
+  - platform: template
+    id: enroll_slot
+    name: "Fingerprint Slot"
+    icon: mdi:numeric
+    entity_category: config
+    min_value: 0
+    max_value: 199        # R503 capacity is 200 templates, indexed from 0
+    step: 1
+    mode: box
+    optimistic: true
+    restore_value: true
+    initial_value: 0
+
+button:
+  # Enroll into the slot selected above. Place and lift the finger four times;
+  # the aura ring flashes blue after each accepted capture.
+  - platform: template
+    name: "Enroll Fingerprint"
+    icon: mdi:fingerprint
+    entity_category: config
+    on_press:
+      - script.execute:
+          id: do_enroll
+          slot: !lambda return (int) id(enroll_slot).state;
+          scans: 4
+
+  # Abandon an enrollment you started by mistake, without waiting out the
+  # watchdog. Safe to press when nothing is enrolling.
+  - platform: template
+    name: "Cancel Enrollment"
+    icon: mdi:cancel
+    entity_category: config
+    on_press:
+      - script.stop: enroll_watchdog
+      - fingerprint_grow.cancel_enroll:
+
+  - platform: template
+    name: "Delete Fingerprint"
+    icon: mdi:fingerprint-off
+    entity_category: config
+    on_press:
+      - if:
+          condition:
+            lambda: return !id(fp)->is_failed();
+          then:
+            - fingerprint_grow.delete:
+                finger_id: !lambda return (uint16_t) id(enroll_slot).state;
+
+  # No "delete all" button on purpose — that one stays an API action, so it
+  # cannot be triggered by a stray tap on the device page.
+  - platform: restart
+    name: "Restart"
+
+binary_sensor:
+  - platform: fingerprint_grow
+    name: "Fingerprint Enrolling"
+
+  # True when the R503 did not answer at boot, i.e. it is unplugged or dead.
+  # The rest of the device keeps working; this is how you find out.
+  - platform: template
+    name: "Fingerprint Reader Fault"
+    device_class: problem
+    entity_category: diagnostic
+    lambda: return id(fp)->is_failed();
+
+  # Tamper switch, wired NC-to-3.3V with an internal pull-down, so an unwired
+  # pin reads "no tamper".
+  - platform: gpio
+    id: tamper
+    name: "Tamper"
+    device_class: tamper
+    pin:
+      number: ${pin_tamper}
+      mode:
+        input: true
+        pulldown: true
+    filters:
+      - delayed_on: 50ms
+      - delayed_off: 500ms
+    on_press:
+      - script.execute: fb_lockdown
+      - homeassistant.event:
+          event: esphome.entrance_tamper
+          data:
+            device: ${device_name}
+
+  # OPTIONAL — the keypad's two PINK wires are a dry contact that closes while
+  # the bell button is held. One pink to GND, the other here with an internal
+  # pull-up. Unwired, the pull-up holds it inactive, so leaving it out is safe.
+  # Verify it really is a dry contact before connecting: measure it with a multimeter first.
+  - platform: gpio
+    id: bell_button
+    name: "Doorbell"
+    icon: mdi:doorbell
+    pin:
+      number: ${pin_bell}
+      mode:
+        input: true
+        pullup: true
+      inverted: true
+    filters:
+      - delayed_on: 30ms
+      - delayed_off: 200ms
+    on_press:
+      - homeassistant.event:
+          event: esphome.entrance_bell
+          data:
+            device: ${device_name}
+
+sensor:
+  - platform: fingerprint_grow
+    fingerprint_count:
+      name: "Fingerprint Count"
+    capacity:
+      name: "Fingerprint Capacity"
+    security_level:
+      name: "Fingerprint Security Level"
+    status:
+      name: "Fingerprint Status"
+    # These two answer "who just scanned", which is operational rather than
+    # diagnostic. An empty entity_category overrides the platform default and
+    # puts them in the main Sensors section of the device page.
+    last_finger_id:
+      name: "Last Finger ID"
+      entity_category: ""
+    last_confidence:
+      name: "Last Finger Confidence"
+      entity_category: ""
+
+  # A boot timestamp rather than a counter: it is published once and never
+  # changes until the next reboot, so it costs one state instead of a fresh
+  # value every interval, and Home Assistant renders it as "x ago" anyway.
+  - platform: uptime
+    type: timestamp
+    name: "Last Boot"
+
+  - platform: wifi_signal
+    name: "WiFi Signal"
+    update_interval: 300s
+
+text_sensor:
+  - platform: template
+    id: last_tag
+    name: "Last Scanned Card"
+    icon: mdi:card-account-details
+    update_interval: never
+
+  - platform: version
+    name: "ESPHome Version"
+
+  - platform: wifi_info
+    ip_address:
+      name: "IP Address"
+
+# The onboard DevKit LED. ESPHome warns that GPIO2 is a strapping pin, which is
+# expected and safe here: the DevKitC wires its LED through a series resistor to
+# ground, so the pin is not held high at boot, and it is only driven afterwards.
+status_led:
+  pin:
+    number: GPIO2

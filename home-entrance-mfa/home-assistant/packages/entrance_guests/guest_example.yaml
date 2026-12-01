@@ -1,0 +1,49 @@
+# =============================================================================
+#  Guest: Example - a guest for trying the feature out
+# =============================================================================
+#  Every day 08:00-22:00, at most 3 uses. Starts switched off.
+#
+#  To try it: map a test PIN to "guest_example" in entrance_pins
+#  (packages/secrets.yaml), reload all YAML, and switch "Guest: Example" on.
+#  How guest codes work, and how to add or delete one: README.md here.
+# =============================================================================
+
+input_boolean:
+  # On/off. No `initial:`, so it keeps its state across a restart - and a new
+  # guest starts off.
+  entrance_guest_example:
+    name: "Guest: Example"
+    icon: mdi:account-clock
+
+template:
+  - binary_sensor:
+      # The condition: on while this guest is allowed in. Any template works -
+      # see README.md.
+      #
+      # No unique_id, on purpose. Without one, deleting this file and
+      # reloading removes the sensor completely. With one, Home Assistant
+      # would keep an orphaned "no longer provided" entry in
+      # Settings > Entities until someone deleted it by hand.
+      # default_entity_id still pins the entity id the engine looks for.
+      - name: "Guest: Example allowed"
+        default_entity_id: binary_sensor.entrance_guest_example
+        icon: mdi:calendar-clock
+        state: "{{ today_at('08:00') <= now() < today_at('22:00') }}"
+        attributes:
+          # The optional limit: how many times the code may open the door.
+          # Delete these two lines for no limit.
+          maximum: 3
+
+input_number:
+  # How many times this code has opened the door. Reset it to 0 to allow more
+  # uses. It is an input_number and not a counter because it reloads with the
+  # rest of the file: the counter integration has no reload service, so a
+  # guest built on one needed a restart. `max` is only a ceiling above any
+  # limit you would set - the limit itself is `maximum` above.
+  entrance_guest_example:
+    name: "Guest: Example uses"
+    icon: mdi:counter
+    min: 0
+    max: 100000
+    step: 1
+    mode: box

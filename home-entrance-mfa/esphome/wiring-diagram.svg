@@ -1,0 +1,129 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1500" height="1094" viewBox="0 0 1500 1094" font-family="Segoe UI, Helvetica, Arial, sans-serif">
+<rect width="1500" height="1094" fill="#ffffff"/>
+<text x="40" y="44" font-size="28" font-weight="700" fill="#111">Entrance MFA - wiring</text>
+<text x="40" y="72" font-size="15" fill="#555">ESP32 indoors, sensors at the door, one 16-core 24 AWG screened cable between them. Every converter is indoors: only final voltages leave the house.</text>
+<defs><marker id="ah" markerWidth="10" markerHeight="8" refX="9" refY="4" orient="auto"><path d="M0,0 L10,4 L0,8 z" fill="#444"/></marker></defs>
+<text x="40" y="112" font-size="16" font-weight="700" fill="#0b5394">POWER (indoors)</text>
+<rect x="40" y="124" width="230" height="56" rx="8" fill="#f4f6f8" stroke="#9aa5b1"/>
+<text x="52" y="148" font-size="15" font-weight="600" fill="#111">24 V wall adapter</text>
+<text x="52" y="168" font-size="13" fill="#444">door rail · 5.5 × 2.1 mm, centre +</text>
+<line x1="270" y1="152" x2="330" y2="152" stroke="#444" stroke-width="2" marker-end="url(#ah)"/>
+<rect x="330" y="124" width="190" height="56" rx="8" fill="#f4f6f8" stroke="#9aa5b1"/>
+<text x="342" y="148" font-size="15" font-weight="600" fill="#111">LM2596 buck</text>
+<text x="342" y="168" font-size="13" fill="#444">24 V → 5.0 V (set first!)</text>
+<line x1="520" y1="152" x2="580" y2="152" stroke="#444" stroke-width="2" marker-end="url(#ah)"/>
+<rect x="580" y="124" width="210" height="56" rx="8" fill="#f4f6f8" stroke="#9aa5b1"/>
+<text x="592" y="148" font-size="15" font-weight="600" fill="#111">ESP32 VIN (5 V)</text>
+<text x="592" y="168" font-size="13" fill="#444">3V3 pin feeds the R503</text>
+<text x="285" y="204" font-size="13" fill="#444">24 V also → 0.5 A PTC → conductor #1 (keypad)</text>
+<rect x="40" y="214" width="230" height="56" rx="8" fill="#f4f6f8" stroke="#9aa5b1"/>
+<text x="52" y="238" font-size="15" font-weight="600" fill="#111">Reolink adapter</text>
+<text x="52" y="258" font-size="13" fill="#444">24 V 0.5 A · camera rail, independent</text>
+<line x1="270" y1="242" x2="330" y2="242" stroke="#444" stroke-width="2" marker-end="url(#ah)"/>
+<rect x="330" y="214" width="190" height="56" rx="8" fill="#f4f6f8" stroke="#9aa5b1"/>
+<text x="342" y="238" font-size="15" font-weight="600" fill="#111">1 A PTC</text>
+<text x="342" y="258" font-size="13" fill="#444">→ conductors #14 / #15</text>
+<rect x="860" y="124" width="600" height="146" rx="8" fill="#fff4f2" stroke="#e0a39a"/>
+<text x="872" y="148" font-size="15" font-weight="600" fill="#111">Not connected</text>
+<text x="872" y="172" font-size="14" fill="#333">A6-MF-W relay wires (orange NC, purple COM, blue NO):</text>
+<text x="872" y="194" font-size="14" fill="#333">left disconnected and taped off individually.</text>
+<text x="872" y="224" font-size="14" fill="#333">The panel has no relay and no line to the lock.</text>
+<text x="872" y="246" font-size="14" fill="#333">Home Assistant drives the smart lock over its own channel.</text>
+<text x="40" y="320" font-size="16" font-weight="700" fill="#0b5394">INDOORS: ESP32 on screw-terminal board</text>
+<rect x="540" y="302" width="420" height="632" rx="10" fill="#f7f7f2" stroke="#d8d4c4"/>
+<text x="750.0" y="320" font-size="14" font-weight="600" fill="#6b6247" text-anchor="middle">16-core cable through the wall</text>
+<text x="1010" y="320" font-size="16" font-weight="700" fill="#0b5394">AT THE DOOR: panel (no electronics)</text>
+<rect x="20" y="330" width="1460" height="38" fill="#fafbfc"/>
+<text x="40" y="352" font-size="14" fill="#111">24 V door rail, via 0.5 A PTC</text>
+<line x1="520" y1="347" x2="980" y2="347" stroke="#d62828" stroke-width="5"/>
+<rect x="658.0" y="335" width="184" height="24" rx="12" fill="#ffffff" stroke="#c9c3ad"/>
+<text x="750.0" y="352" font-size="13" text-anchor="middle" fill="#333">#1 +24 V keypad</text>
+<text x="1010" y="352" font-size="14" fill="#111">A6-MF-W red (DC+, 10-24 V)</text>
+<text x="40" y="390" font-size="14" fill="#111">GND star point</text>
+<line x1="520" y1="385" x2="980" y2="385" stroke="#222222" stroke-width="5"/>
+<rect x="658.0" y="373" width="184" height="24" rx="12" fill="#ffffff" stroke="#c9c3ad"/>
+<text x="750.0" y="390" font-size="13" text-anchor="middle" fill="#333">#2 power GND</text>
+<text x="1010" y="390" font-size="14" fill="#111">A6-MF-W black · bell pink · tamper return</text>
+<rect x="20" y="406" width="1460" height="38" fill="#fafbfc"/>
+<text x="40" y="428" font-size="14" fill="#111">GPIO34 + 4.7 kΩ to GND</text>
+<line x1="520" y1="423" x2="980" y2="423" stroke="#2a9d3c" stroke-width="5"/>
+<rect x="658.0" y="411" width="184" height="24" rx="12" fill="#ffffff" stroke="#c9c3ad"/>
+<text x="750.0" y="428" font-size="13" text-anchor="middle" fill="#333">#3 Wiegand D0</text>
+<text x="1010" y="428" font-size="14" fill="#111">A6-MF-W green (D0, 5 V)</text>
+<text x="40" y="466" font-size="14" fill="#111">GPIO35 + 4.7 kΩ to GND</text>
+<line x1="520" y1="461" x2="980" y2="461" stroke="#888" stroke-width="7"/>
+<line x1="520" y1="461" x2="980" y2="461" stroke="#ffffff" stroke-width="5"/>
+<rect x="658.0" y="449" width="184" height="24" rx="12" fill="#ffffff" stroke="#c9c3ad"/>
+<text x="750.0" y="466" font-size="13" text-anchor="middle" fill="#333">#4 Wiegand D1</text>
+<text x="1010" y="466" font-size="14" fill="#111">A6-MF-W white (D1, 5 V)</text>
+<rect x="20" y="482" width="1460" height="38" fill="#fafbfc"/>
+<text x="40" y="504" font-size="14" fill="#111">GPIO25 (open-drain, active low)</text>
+<line x1="520" y1="499" x2="980" y2="499" stroke="#8d5524" stroke-width="5"/>
+<rect x="658.0" y="487" width="184" height="24" rx="12" fill="#ffffff" stroke="#c9c3ad"/>
+<text x="750.0" y="504" font-size="13" text-anchor="middle" fill="#333">#5 keypad LED</text>
+<text x="1010" y="504" font-size="14" fill="#111">A6-MF-W brown (green LED)</text>
+<text x="40" y="542" font-size="14" fill="#111">GPIO26 (open-drain, active low)</text>
+<line x1="520" y1="537" x2="980" y2="537" stroke="#e9c46a" stroke-width="5"/>
+<rect x="658.0" y="525" width="184" height="24" rx="12" fill="#ffffff" stroke="#c9c3ad"/>
+<text x="750.0" y="542" font-size="13" text-anchor="middle" fill="#333">#6 keypad buzzer</text>
+<text x="1010" y="542" font-size="14" fill="#111">A6-MF-W yellow (buzzer)</text>
+<rect x="20" y="558" width="1460" height="38" fill="#fafbfc"/>
+<text x="40" y="580" font-size="14" fill="#111">ESP32 3V3</text>
+<line x1="520" y1="575" x2="980" y2="575" stroke="#d62828" stroke-width="5"/>
+<rect x="658.0" y="563" width="184" height="24" rx="12" fill="#ffffff" stroke="#c9c3ad"/>
+<text x="750.0" y="580" font-size="13" text-anchor="middle" fill="#333">#7 R503 +3.3 V</text>
+<text x="1010" y="580" font-size="14" fill="#111">R503 red (VCC), white 3.3VT bridged to it</text>
+<text x="40" y="618" font-size="14" fill="#111">GND (own return)</text>
+<line x1="520" y1="613" x2="980" y2="613" stroke="#222222" stroke-width="5"/>
+<rect x="658.0" y="601" width="184" height="24" rx="12" fill="#ffffff" stroke="#c9c3ad"/>
+<text x="750.0" y="618" font-size="13" text-anchor="middle" fill="#333">#8 R503 GND</text>
+<text x="1010" y="618" font-size="14" fill="#111">R503 black (GND)</text>
+<rect x="20" y="634" width="1460" height="38" fill="#fafbfc"/>
+<text x="40" y="656" font-size="14" fill="#111">GPIO16 (UART RX)</text>
+<line x1="520" y1="651" x2="980" y2="651" stroke="#e9c46a" stroke-width="5"/>
+<rect x="658.0" y="639" width="184" height="24" rx="12" fill="#ffffff" stroke="#c9c3ad"/>
+<text x="750.0" y="656" font-size="13" text-anchor="middle" fill="#333">#9 R503 TXD</text>
+<text x="1010" y="656" font-size="14" fill="#111">R503 yellow (TXD)</text>
+<text x="40" y="694" font-size="14" fill="#111">GPIO17 (UART TX)</text>
+<line x1="520" y1="689" x2="980" y2="689" stroke="#8d5524" stroke-width="5"/>
+<rect x="658.0" y="677" width="184" height="24" rx="12" fill="#ffffff" stroke="#c9c3ad"/>
+<text x="750.0" y="694" font-size="13" text-anchor="middle" fill="#333">#10 R503 RXD</text>
+<text x="1010" y="694" font-size="14" fill="#111">R503 brown (RXD)</text>
+<rect x="20" y="710" width="1460" height="38" fill="#fafbfc"/>
+<text x="40" y="732" font-size="14" fill="#111">GPIO4 (low = finger)</text>
+<line x1="520" y1="727" x2="980" y2="727" stroke="#1d6fd8" stroke-width="5"/>
+<rect x="658.0" y="715" width="184" height="24" rx="12" fill="#ffffff" stroke="#c9c3ad"/>
+<text x="750.0" y="732" font-size="13" text-anchor="middle" fill="#333">#11 R503 WAKEUP</text>
+<text x="1010" y="732" font-size="14" fill="#111">R503 blue (WAKEUP)</text>
+<text x="40" y="770" font-size="14" fill="#111">GPIO27</text>
+<line x1="520" y1="765" x2="980" y2="765" stroke="#7a7a7a" stroke-width="5"/>
+<rect x="658.0" y="753" width="184" height="24" rx="12" fill="#ffffff" stroke="#c9c3ad"/>
+<text x="750.0" y="770" font-size="13" text-anchor="middle" fill="#333">#12 tamper loop</text>
+<text x="1010" y="770" font-size="14" fill="#111">tamper switch (NC), returns on #2</text>
+<rect x="20" y="786" width="1460" height="38" fill="#fafbfc"/>
+<text x="40" y="808" font-size="14" fill="#111">GPIO33</text>
+<line x1="520" y1="803" x2="980" y2="803" stroke="#e07aa8" stroke-width="5"/>
+<rect x="658.0" y="791" width="184" height="24" rx="12" fill="#ffffff" stroke="#c9c3ad"/>
+<text x="750.0" y="808" font-size="13" text-anchor="middle" fill="#333">#13 bell key</text>
+<text x="1010" y="808" font-size="14" fill="#111">A6-MF-W pink (other pink on #2)</text>
+<text x="40" y="846" font-size="14" fill="#111">Reolink adapter +, via 1 A PTC</text>
+<line x1="520" y1="841" x2="980" y2="841" stroke="#d62828" stroke-width="5"/>
+<rect x="658.0" y="829" width="184" height="24" rx="12" fill="#ffffff" stroke="#c9c3ad"/>
+<text x="750.0" y="846" font-size="13" text-anchor="middle" fill="#333">#14 +24 V camera</text>
+<text x="1010" y="846" font-size="14" fill="#111">Reolink doorbell +</text>
+<rect x="20" y="862" width="1460" height="38" fill="#fafbfc"/>
+<text x="40" y="884" font-size="14" fill="#111">Reolink adapter −</text>
+<line x1="520" y1="879" x2="980" y2="879" stroke="#222222" stroke-width="5"/>
+<rect x="658.0" y="867" width="184" height="24" rx="12" fill="#ffffff" stroke="#c9c3ad"/>
+<text x="750.0" y="884" font-size="13" text-anchor="middle" fill="#333">#15 camera GND</text>
+<text x="1010" y="884" font-size="14" fill="#111">Reolink doorbell −</text>
+<text x="40" y="922" font-size="14" fill="#111"></text>
+<line x1="520" y1="917" x2="980" y2="917" stroke="#cccccc" stroke-width="5" stroke-dasharray="6 6"/>
+<rect x="658.0" y="905" width="184" height="24" rx="12" fill="#ffffff" stroke="#c9c3ad"/>
+<text x="750.0" y="922" font-size="13" text-anchor="middle" fill="#333">#16 spare</text>
+<text x="1010" y="922" font-size="14" fill="#111"></text>
+<text x="40" y="978" font-size="13" fill="#444">• Common ground is mandatory: keypad GND, ESP32 GND and the buck&#x27;s output GND meet at one indoor star point.</text>
+<text x="40" y="1002" font-size="13" fill="#444">• D0/D1: the keypad pulls up to 5 V through ~2.6 kΩ inside; a 4.7 kΩ resistor to GND at the ESP32 end makes the divider (~3.2 V).</text>
+<text x="40" y="1026" font-size="13" fill="#444">• R503 colours are this unit&#x27;s (connector cut off). Fit 100 µF + 100 nF across VCC/GND at the module.</text>
+<text x="40" y="1050" font-size="13" fill="#444">• Cable screen: grounded at the indoor end only. Keypad in Wiegand reader mode (6# 7#), see KEYPAD-SETUP.md.</text>
+</svg>
