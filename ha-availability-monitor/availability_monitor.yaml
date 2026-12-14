@@ -1,0 +1,248 @@
+# =============================================================================
+#  Availability Monitor - one alert per outage, opt-out, tuned by labels
+# =============================================================================
+#
+#  Watches EVERY device in the house by default. You only touch a device when
+#  you want something other than the default, and you do it with a label in
+#  Settings > Areas, labels & zones - never by editing this file.
+#
+#    mon:ignore    on a DEVICE or ENTITY   never watch it
+#    mon:watch     on ENTITIES of a device watch only those, ignore its others
+#    mon:instant   on a DEVICE             alert after ~1 minute down
+#    mon:5min      on a DEVICE             alert after ~5 minutes down
+#    mon:1h        on a DEVICE             alert after ~1 hour down
+#    (no label)    on a DEVICE             alert after the default below
+#
+#  Precedence, most specific first: mon:ignore > mon:watch > tier > default.
+#  A label that does not exist yet resolves to "nothing is labeled", so the
+#  monitor works before you have created any of them.
+#
+#  ---- How it works ----------------------------------------------------------
+#
+#  There is no wildcard state trigger in Home Assistant - `platform: state`
+#  requires an entity_id - so "watch everything" cannot be a state trigger.
+#  The alternative, triggering on every state_changed event, would wake an
+#  automation thousands of times an hour on a small box. So instead the sensor
+#  below polls once a minute and publishes the set of devices that are currently
+#  down past their tolerance. The automation triggers on that sensor and
+#  compares the new set against the old one:
+#
+#    in the new set but not the old  ->  notify (this is the "once per outage")
+#    in the old set but not the new  ->  dismiss the notification
+#
+#  Because a template entity whose state AND attributes are unchanged does not
+#  fire state_changed at all, a quiet house costs exactly one template render a
+#  minute and zero automation runs. Nothing here uses `delay:` or
+#  `wait_for_trigger`, so a restart mid-outage loses nothing.
+#
+#  ---- What a restart does ---------------------------------------------------
+#
+#  last_changed resets for every entity when HA restarts, so right after a
+#  restart nothing looks like it has been down long enough and the set empties.
+#  That is deliberate: it is the startup grace period. HA genuinely cannot know
+#  how long something was down before it booted.
+#
+#  Two things keep that from lying to you:
+#
+#    * The automation ignores the sensor's first render after a restart, so
+#      coming back from `unknown` is not mistaken for a house-wide outage.
+#    * Dropping out of the set does not by itself dismiss an alert. A device
+#      that is still unavailable keeps its notification through the restart;
+#      only entities that are actually back, or a device that has since been
+#      labeled mon:ignore, clear it.
+#
+#  A device still down after a restart therefore keeps its existing alert, and
+#  re-alerts once its tolerance elapses again. That second alert reuses the
+#  same tag, so it replaces the notification rather than stacking a new one.
+#
+#  ---- Deliberately NOT watched ----------------------------------------------
+#
+#  * `unknown` - only `unavailable` counts. `unknown` means the device is alive
+#    but has no value yet, which is normal and permanent for a lot of entities.
+#    To include it, add 'unknown' to bad_states below.
+#  * Entities with no device (helpers, template sensors, groups, sun) - they
+#    cannot carry a device label and are not things that go offline.
+#
+#  ---- Suggested first labels ------------------------------------------------
+#
+#  Nothing here is applied automatically - these are the devices most likely to
+#  cry wolf, worth putting mon:ignore on before the first quiet week:
+#
+#    * Phones (the companion-app devices) - they drop off WiFi nightly.
+#    * Anything battery-powered that sleeps between reports, if a full 2h gap
+#      is normal for it.
+#    * Cloud-backed integrations that go unavailable whenever the vendor's API
+#      hiccups, rather than when anything in the house is actually wrong.
+#    * Devices that only exist while something is running - a guest laptop, a
+#      cast target, a phone hotspot.
+#
+#  Rather than guessing up front, leave it as-is for a week and label whatever
+#  actually wakes you. sensor.unavailable_devices lists the current offenders
+#  with their entities, so the ones worth silencing name themselves.
+#
+#  If you already have an older hand-listed "device unavailable" automation,
+#  expect two alerts for anything on that list until you turn it off.
+# =============================================================================
+
+template:
+  # ---------------------------------------------------------------------------
+  #  The poll: which devices are down, past their tolerance, right now.
+  # ---------------------------------------------------------------------------
+  #  Attributes stay stable for the whole outage (the device's name, its bad
+  #  entities, and when it went down) so a persisting outage does not re-fire
+  #  the automation every minute. Downtime is deliberately NOT an attribute -
+  #  it would change on every poll and re-trigger constantly; the automation
+  #  derives it from `since` when it actually sends something.
+  # ---------------------------------------------------------------------------
+  - trigger:
+      - trigger: time_pattern
+        minutes: /1
+      - trigger: homeassistant
+        event: start
+    variables:
+      bad_states: ['unavailable']
+
+      # Tolerances in seconds. These live here rather than in input_number
+      # helpers because they appear exactly once and are house-wide policy,
+      # not something re-tuned from the dashboard.
+      tol_default: 7200   # 2h
+      tol_instant: 60     # one poll; the poll interval is the floor
+      tol_5min: 300
+      tol_1h: 3600
+
+      ignored_devices: "{{ label_devices('mon:ignore') }}"
+      ignored_entities: "{{ label_entities('mon:ignore') }}"
+      watch_entities: "{{ label_entities('mon:watch') }}"
+      instant_devices: "{{ label_devices('mon:instant') }}"
+      fivemin_devices: "{{ label_devices('mon:5min') }}"
+      onehour_devices: "{{ label_devices('mon:1h') }}"
+
+      # Every bad entity that belongs to a device we still care about, as
+      # {dev, ent, since}. device_id() is only called for entities that are
+      # already bad, so this loop stays cheap in a healthy house.
+      bad_rows: >-
+        {% set ns = namespace(rows=[]) %}
+        {% for s in states if s.state in bad_states
+                             and s.entity_id not in ignored_entities %}
+          {% set dev = device_id(s.entity_id) %}
+          {% if dev is not none and dev not in ignored_devices %}
+            {% set ns.rows = ns.rows + [{'dev': dev, 'ent': s.entity_id,
+                                         'since': s.last_changed.isoformat()}] %}
+          {% endif %}
+        {% endfor %}
+        {{ ns.rows }}
+
+      # mon:watch narrowing. Skipped entirely when no entity carries the label,
+      # which is the normal case - device_entities() is the expensive call here.
+      watched_rows: >-
+        {% if watch_entities | count == 0 %}
+          {{ bad_rows }}
+        {% else %}
+          {% set ns = namespace(rows=[]) %}
+          {% for r in bad_rows %}
+            {% set narrowed = device_entities(r.dev) | select('in', watch_entities) | list %}
+            {% if narrowed | count == 0 or r.ent in narrowed %}
+              {% set ns.rows = ns.rows + [r] %}
+            {% endif %}
+          {% endfor %}
+          {{ ns.rows }}
+        {% endif %}
+
+      # Group by device, apply that device's tolerance, keep what is over it.
+      # A device went down when the FIRST of its currently-bad entities went
+      # bad, so downtime is measured from the oldest of them.
+      down: >-
+        {% set ns = namespace(out=[]) %}
+        {% for dev in watched_rows | map(attribute='dev') | unique %}
+          {% set rows = watched_rows | selectattr('dev', 'eq', dev) | list %}
+          {% set since = rows | map(attribute='since') | min %}
+          {% set tol = tol_instant if dev in instant_devices
+                  else tol_5min if dev in fivemin_devices
+                  else tol_1h if dev in onehour_devices
+                  else tol_default %}
+          {% if (now() - (since | as_datetime)).total_seconds() >= tol %}
+            {% set ns.out = ns.out + [{
+                 'id': dev,
+                 'name': device_attr(dev, 'name_by_user')
+                         or device_attr(dev, 'name') or dev,
+                 'entities': rows | map(attribute='ent') | sort | list,
+                 'since': since }] %}
+          {% endif %}
+        {% endfor %}
+        {{ ns.out | sort(attribute='name') }}
+    sensor:
+      - name: Unavailable devices
+        unique_id: availability_monitor_unavailable_devices
+        icon: mdi:lan-disconnect
+        state: "{{ down | count }}"
+        attributes:
+          devices: "{{ down }}"
+
+automation:
+  - id: availability_monitor_notify
+    alias: 'Maintenance: Availability monitor'
+    description: Alerts once when a device has been unavailable past its tolerance, and dismisses the alert when it comes back.
+    triggers:
+      - trigger: state
+        entity_id: sensor.unavailable_devices
+    conditions:
+      - condition: template
+        alias: Sensor had a real reading before this change
+        value_template: >-
+          {{ trigger.from_state is not none
+             and trigger.from_state.state not in ['unknown', 'unavailable'] }}
+    actions:
+      - variables:
+          before: "{{ trigger.from_state.attributes.get('devices', []) }}"
+          after: "{{ trigger.to_state.attributes.get('devices', []) }}"
+          before_ids: "{{ before | map(attribute='id') | list }}"
+          after_ids: "{{ after | map(attribute='id') | list }}"
+          newly_down: "{{ after | rejectattr('id', 'in', before_ids) | list }}"
+          # Leaving the set is NOT the same as being back. A restart resets
+          # every last_changed, so a device that is still dead drops out with a
+          # downtime of ~0 and would otherwise have its alert dismissed while
+          # it is still down. Only dismiss once its entities are genuinely no
+          # longer unavailable - or once it has been given the mon:ignore
+          # label, which is usually done *because* of the alert.
+          recovered_ids: >-
+            {% set ignored = label_devices('mon:ignore') %}
+            {% set ns = namespace(out=[]) %}
+            {% for d in before if d.id not in after_ids %}
+              {% if d.id in ignored
+                    or expand(d.entities)
+                       | selectattr('state', 'eq', 'unavailable')
+                       | list | count == 0 %}
+                {% set ns.out = ns.out + [d.id] %}
+              {% endif %}
+            {% endfor %}
+            {{ ns.out }}
+      - repeat:
+          for_each: "{{ newly_down }}"
+          sequence:
+            - action: notify.mobile_app_your_phone
+              continue_on_error: true
+              data:
+                title: "⚠️ {{ repeat.item.name }} unavailable"
+                message: >-
+                  {% set secs = (now() - (repeat.item.since | as_datetime)).total_seconds() | int %}
+                  {% set ents = repeat.item.entities %}
+                  Down {{ '{}h {}m'.format(secs // 3600, secs % 3600 // 60)
+                          if secs >= 3600 else '{}m'.format(secs // 60) }}.
+                  {{ ents | count }} entit{{ 'y' if ents | count == 1 else 'ies' }}:
+                  {{ ents[:5] | join(', ') }}{{ ', …' if ents | count > 5 else '' }}
+                data:
+                  clickAction: "/config/devices/device/{{ repeat.item.id }}"
+                  tag: "avmon_{{ repeat.item.id }}"
+                  channel: Maintenance
+                  notification_icon: mdi:lan-disconnect
+      - repeat:
+          for_each: "{{ recovered_ids }}"
+          sequence:
+            - action: notify.mobile_app_your_phone
+              continue_on_error: true
+              data:
+                message: clear_notification
+                data:
+                  tag: "avmon_{{ repeat.item }}"
+    mode: queued
+    max: 10
